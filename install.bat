@@ -179,6 +179,30 @@ if "%GLOBAL_INSTALL%"=="1" (
     echo - Launch directly from folder:
     echo     "%PROJ_DIR%\win_gemini_cli.bat"
 )
+
+:: Chrome extension: Chrome does not let scripts install extensions, so guide the one-time manual step.
+set "EXT_DIR=%PROJ_DIR%\chrome-extension"
+if not exist "%EXT_DIR%\manifest.json" goto extension_done
+echo.
+echo ------------------------------------------------------------
+echo   Chrome extension ^(Win-Gemini Bridge^)
+echo ------------------------------------------------------------
+if "%DO_GIT_PULL%"=="1" goto extension_update
+if "%DO_UPGRADE%"=="1" goto extension_update
+echo One-time manual step per machine/Chrome profile ^(skip if already loaded^):
+echo   1. In Chrome open chrome://extensions and turn on Developer mode ^(top right^).
+echo   2. Click "Load unpacked" and select this folder ^(path copied to clipboard^):
+echo        %EXT_DIR%
+echo   3. Keep this folder in place: Chrome loads the extension from it.
+<nul set /p "=%EXT_DIR%" | clip
+start "" explorer "%EXT_DIR%"
+goto extension_done
+
+:extension_update
+echo If the extension changed, click its reload icon in chrome://extensions ^(or restart Chrome^).
+echo   Folder: %EXT_DIR%
+
+:extension_done
 echo.
 if "%DO_PAUSE%"=="1" pause
 exit /b 0
