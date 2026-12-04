@@ -6,7 +6,24 @@ Because the `gemini.google.com` web chat does not expose a developer API key or 
 
 ## Quick Start
 
-From PowerShell or Command Prompt in `c:\Users\Admin\Gemini CLI`:
+### Installing on Another Windows Machine
+
+Copy this folder (or clone the repository) onto the target Windows 10/11 PC and double-click **`install.bat`** (or run it in a terminal):
+
+```bat
+install.bat
+```
+
+`install.bat` automatically:
+1. Installs [`uv`](https://docs.astral.sh/uv/) if not already present (and `uv` automatically provisions Python 3.13+ if Python is not installed).
+2. Creates the local `.venv` and installs dependencies (`uv sync --no-dev`).
+3. Installs the global `win-gemini` command onto your user `PATH` (`uv tool install --force .` + `uv tool update-shell`).
+
+Pass `--local-only` if you only want the local `.venv` without adding `win-gemini` globally.
+
+### Running the CLI
+
+From any new terminal (after running `install.bat`), or directly from `c:\Users\Admin\Gemini CLI`:
 
 ```powershell
 # Interactive auto-watch mode

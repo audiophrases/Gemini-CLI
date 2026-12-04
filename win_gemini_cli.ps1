@@ -4,4 +4,4 @@ param(
 )
 
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-& uv run --project $ProjectRoot win-gemini @RemainingArgs
+& uv run --no-dev --project $ProjectRoot win-gemini @RemainingArgs
