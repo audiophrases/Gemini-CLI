@@ -15,10 +15,16 @@ Server -> extension
   {"type": "request", "id": "r1", "method": "dom.query", "params": {...}}
   {"type": "pong", "t": ...}
 Extension -> server
-  {"type": "hello", "protocol": BRIDGE_PROTOCOL, "extension_version": "...", "user_agent": "..."}
+  {"type": "hello", "protocol": BRIDGE_PROTOCOL, "extension_version": "...", "user_agent": "...",
+   "features": ["neon"]}
   {"type": "response", "id": "r1", "ok": true, "result": {...}}  |  {"ok": false, "error": "..."}
   {"type": "event", "event": "element_picked", "data": {"tab": {...}, "element": {...}}}
+  {"type": "event", "event": "neon_reply", "data": {"tab": {...}, "chat_path": "...", "text": "...", ...}}
   {"type": "ping", "t": ...}
+
+Request methods: tabs.list, dom.query, dom.inspect, dom.pick, and with the "neon" feature (extension 0.2+)
+neon.send (type a message into the Gemini chat) and neon.status. Extensions without a feature answer its
+methods with an error, and older CLIs ignore events they do not know, so features need no protocol bump.
 """
 
 from __future__ import annotations
@@ -148,6 +154,12 @@ class BrowserBridge:
     def client_info(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._client_info) if self._client_info is not None else None
+
+    def supports(self, feature: str) -> bool:
+        """Whether the connected extension announced ``feature`` (for example "neon") in its hello."""
+        with self._lock:
+            info = self._client_info
+            return info is not None and feature in info.get("features", ())
 
     def start(self) -> None:
         """Bind and start serving in a daemon thread. Raises OSError if the port is unavailable."""
@@ -299,10 +311,12 @@ class BrowserBridge:
         if kind == "ping":
             self._send(conn, {"type": "pong", "t": msg.get("t")})
         elif kind == "hello":
+            features = msg.get("features")
             info = {
                 "protocol": msg.get("protocol"),
                 "extension_version": msg.get("extension_version"),
                 "user_agent": msg.get("user_agent"),
+                "features": [f for f in features if isinstance(f, str)] if isinstance(features, list) else [],
             }
             if info["protocol"] != BRIDGE_PROTOCOL:
                 self._events.put(BridgeEvent("protocol_mismatch", info))
@@ -320,6 +334,8 @@ class BrowserBridge:
             if msg.get("event") == "element_picked":
                 self.last_picked = data
                 self._events.put(BridgeEvent("element_picked", data))
+            elif msg.get("event") == "neon_reply":
+                self._events.put(BridgeEvent("neon_reply", data))
 
     def _resolve(self, msg: dict[str, Any]) -> None:
         with self._lock:

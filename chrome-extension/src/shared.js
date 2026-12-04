@@ -23,7 +23,12 @@ export const MSG = {
   setPort: 'wg:set-port',         // popup -> SW
   picked: 'wg:picked',            // content script -> SW
   pickCancelled: 'wg:pick-cancelled', // content script -> SW
+  neonReply: 'wg:neon-reply',     // Gemini content script (src/neon.js) -> SW: a finished relay reply
+  wake: 'wg:wake',                // Gemini content script -> SW: the user is back on Gemini, reconnect now
 };
+
+// What this extension can do beyond the browser_* tools, announced to gemini-cli in its hello message.
+export const FEATURES = ['neon'];
 
 export function errorMessage(err) {
   return (err && err.message) || String(err);

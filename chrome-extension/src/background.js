@@ -1,17 +1,21 @@
 // Service worker: keeps a WebSocket open to gemini-cli on 127.0.0.1, answers its DOM requests,
-// and runs the element picker (started from the popup, the keyboard shortcut, or browser_pick).
+// runs the element picker (started from the popup, the keyboard shortcut, or browser_pick), and relays
+// messages to and from the Gemini chat (src/neon.js) so the user does not copy and paste them.
 import {
   BRIDGE_PROTOCOL,
   CLOSE_BUSY,
   CLOSE_PROTOCOL_MISMATCH,
   DEFAULT_PORT,
   EXTENSION_HEADER,
+  FEATURES,
   MSG,
   PROBE_PATH,
   errorMessage,
 } from './shared.js';
 
 const INSPECTOR_FILE = 'src/inspector.js';
+const NEON_FILE = 'src/neon.js';
+const GEMINI_ORIGIN = 'https://gemini.google.com';
 const KEEPALIVE_MS = 20_000; // Chrome keeps a worker alive while WebSocket traffic flows at least every 30 s.
 const RECONNECT_ALARM = 'wg-reconnect'; // wakes a suspended worker to retry while gemini-cli is down
 const MAX_RETRY_MS = 10_000;
@@ -97,7 +101,13 @@ async function openSocket() {
 
   socket.addEventListener('open', () => {
     if (link.socket !== socket) return;
-    send({ type: 'hello', protocol: BRIDGE_PROTOCOL, extension_version: EXT_VERSION, user_agent: navigator.userAgent });
+    send({
+      type: 'hello',
+      protocol: BRIDGE_PROTOCOL,
+      extension_version: EXT_VERSION,
+      user_agent: navigator.userAgent,
+      features: FEATURES,
+    });
     link.keepAlive = setInterval(() => send({ type: 'ping', t: Date.now() }), KEEPALIVE_MS);
   });
   socket.addEventListener('message', (event) => onSocketMessage(socket, event.data));
@@ -124,6 +134,7 @@ function onSocketMessage(socket, raw) {
     link.server = { name: msg.server, version: msg.version };
     link.retryDelay = 1000;
     setState('connected', `Connected to ${msg.server} ${msg.version} on port ${link.port}.`);
+    flushHeldReplies();
   } else if (msg?.type === 'request') {
     handleRequest(msg);
   }
@@ -226,6 +237,8 @@ const METHODS = {
   'dom.query': (params) => runInTab(params.tab_id, 'query', params),
   'dom.inspect': (params) => runInTab(params.tab_id, 'inspect', params),
   'dom.pick': (params) => requestPick(params),
+  'neon.send': (params) => neonSend(params),
+  'neon.status': () => neonStatus(),
 };
 
 async function handleRequest({ id, method, params }) {
@@ -308,6 +321,161 @@ function stopPickerIn(tabId) {
   chrome.scripting
     .executeScript({ target: { tabId }, func: () => globalThis.__winGeminiInspector?.run('stopPicker', {}) })
     .catch(() => {}); // tab closed or navigated: nothing left to stop
+}
+
+// ---------------------------------------------------------------------------- the Gemini chat (src/neon.js)
+
+const MAX_SEND_TIMEOUT_MS = 10 * 60_000;
+const HELD_REPLY_TTL_MS = 30_000;
+const heldReplies = []; // finished replies that arrived while the socket to gemini-cli was still opening
+
+function isGeminiUrl(url) {
+  return typeof url === 'string' && url.startsWith(`${GEMINI_ORIGIN}/`);
+}
+
+function chatPath(url) {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return '';
+  }
+}
+
+// A blank new chat: /app, or /u/<n>/app for a second signed-in account.
+function isNewChatPath(path) {
+  return /^(\/u\/\d+)?\/app\/?$/.test(path);
+}
+
+// A new chat gets its own path (/app -> /app/<id>) once its first message is sent.
+function sameChat(expected, actual) {
+  if (expected === actual) return true;
+  return isNewChatPath(expected) && actual.startsWith(`${expected.replace(/\/$/, '')}/`);
+}
+
+async function geminiTabs() {
+  const tabs = await chrome.tabs.query({ url: `${GEMINI_ORIGIN}/*` });
+  return tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+}
+
+// Inject the Gemini content script (idempotent; the manifest usually has already) and call one command.
+async function callNeon(tab, command, params = {}) {
+  const target = { tabId: tab.id };
+  try {
+    await chrome.scripting.executeScript({ target, files: [NEON_FILE] });
+  } catch (err) {
+    throw new Error(`Cannot reach the Gemini tab ${tab.id}: ${errorMessage(err)}`);
+  }
+  const [injection] = await chrome.scripting.executeScript({
+    target,
+    func: (cmd, args) => globalThis.__winGeminiNeon?.run(cmd, args),
+    args: [command, params],
+  });
+  const reply = injection?.result;
+  if (!reply) throw new Error('The Gemini tab returned no result (it may have navigated away). Try again.');
+  if (!reply.ok) throw new Error(reply.error);
+  return reply.result;
+}
+
+async function waitForTabLoaded(tabId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.status === 'complete' && isGeminiUrl(tab.url)) return tab;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error('The new Gemini tab did not finish loading in time.');
+}
+
+// Where a message from gemini-cli goes: the relay chat it names, a new chat, or else the Gemini tab the
+// user looked at last.
+async function neonTargetTab({ tab_id: tabId, chat_path: expectedPath, new_chat: newChat }) {
+  const tabs = await geminiTabs();
+  if (newChat) {
+    const blank = tabs.find((tab) => tab.status === 'complete' && isNewChatPath(chatPath(tab.url)));
+    if (blank) return blank;
+    // Keep the account of the Gemini tab used last (…/u/1/app for a second signed-in account).
+    const prefix = tabs.length ? chatPath(tabs[0].url).match(/^\/u\/\d+/)?.[0] || '' : '';
+    const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const created = await chrome.tabs.create({
+      url: `${GEMINI_ORIGIN}${prefix}/app`,
+      active: true,
+      ...(focused ? { windowId: focused.windowId } : {}),
+    });
+    return waitForTabLoaded(created.id, 30_000);
+  }
+  if (tabId !== undefined && tabId !== null) {
+    const named = tabs.find((tab) => tab.id === Number(tabId));
+    if (named && (!expectedPath || sameChat(expectedPath, chatPath(named.url)))) return named;
+    // The chat may now be open in another tab; otherwise refuse rather than post into the wrong conversation.
+    const moved = expectedPath && tabs.find((tab) => sameChat(expectedPath, chatPath(tab.url)));
+    if (moved) return moved;
+    throw new Error(
+      named
+        ? 'The Gemini tab gemini-cli was using now shows a different chat.'
+        : 'The Gemini tab gemini-cli was using has been closed or has left Gemini.',
+    );
+  }
+  if (!tabs.length) throw new Error(`No Gemini tab is open. Open ${GEMINI_ORIGIN}/app in Chrome.`);
+  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return focused && isGeminiUrl(focused.url) ? focused : tabs[0];
+}
+
+async function neonSend(params) {
+  const submit = params.submit !== false;
+  const timeoutMs = Math.min(Math.max(Number(params.timeout_ms) || 120_000, 5_000), MAX_SEND_TIMEOUT_MS);
+  const tab = await neonTargetTab(params);
+  // Chrome may hold back rendering in background tabs, so bring the chat to the front of its window; that
+  // does not take focus from the terminal. Text left in the box for the user to finish also focuses Chrome.
+  if (params.activate !== false || !submit) await chrome.tabs.update(tab.id, { active: true });
+  if (!submit) await chrome.windows.update(tab.windowId, { focused: true });
+  const result = await callNeon(tab, 'send', { text: String(params.text ?? ''), submit, timeout_ms: timeoutMs });
+  return { tab: tabSummary(await chrome.tabs.get(tab.id)), ...result };
+}
+
+async function neonStatus() {
+  const tabs = [];
+  for (const tab of await geminiTabs()) {
+    let page;
+    try {
+      page = await callNeon(tab, 'status');
+    } catch (err) {
+      page = { error: errorMessage(err) };
+    }
+    tabs.push({ ...tabSummary(tab), active: tab.active, ...page });
+  }
+  return { tabs };
+}
+
+function forwardReply(tab, reply) {
+  const data = {
+    tab: tabSummary(tab),
+    turn_id: reply?.turn_id ?? null,
+    chat_path: String(reply?.chat_path ?? ''),
+    text: String(reply?.text ?? ''),
+    code_blocks: Array.isArray(reply?.code_blocks) ? reply.code_blocks : [],
+    prompt_is_relay: Boolean(reply?.prompt_is_relay),
+    answered_send: Boolean(reply?.answered_send),
+    finished_at: Date.now(),
+  };
+  if (link.state === 'connected' && send({ type: 'event', event: 'neon_reply', data })) return;
+  // Hold it only across a reconnect in progress; with gemini-cli not running there is no one to tell.
+  if (!link.socket && !link.opening) return;
+  heldReplies.push(data);
+  heldReplies.splice(0, Math.max(0, heldReplies.length - 5));
+}
+
+function flushHeldReplies() {
+  while (heldReplies.length) {
+    const data = heldReplies.shift();
+    if (Date.now() - data.finished_at <= HELD_REPLY_TTL_MS) send({ type: 'event', event: 'neon_reply', data });
+  }
+}
+
+// Tabs that were open before the extension was installed or reloaded get the content script now.
+async function injectNeonIntoOpenTabs() {
+  for (const tab of await geminiTabs()) {
+    chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [NEON_FILE] }).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------- element picker
@@ -481,6 +649,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (pick && pick.tabId === sender.tab.id) cancelPick('The user cancelled the picker (Esc).');
     return undefined;
   }
+  if (msg?.type === MSG.neonReply && sender.tab && isGeminiUrl(sender.tab.url)) {
+    forwardReply(sender.tab, msg.reply);
+    return undefined;
+  }
+  if (msg?.type === MSG.wake) {
+    if (!link.socket) {
+      link.retryDelay = 1000;
+      connect();
+    }
+    return undefined;
+  }
   const handler = POPUP_HANDLERS[msg?.type];
   if (!handler) return undefined;
   handler(msg).then(
@@ -504,7 +683,10 @@ async function ensureReconnectAlarm() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(ensureReconnectAlarm);
+chrome.runtime.onInstalled.addListener(() => {
+  ensureReconnectAlarm();
+  injectNeonIntoOpenTabs();
+});
 chrome.runtime.onStartup.addListener(ensureReconnectAlarm);
 
 // Handy from the service worker console, and used by the end-to-end test.

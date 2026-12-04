@@ -1,6 +1,6 @@
 [project]
 name = "win-gemini-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com)"
 authors = [
     { name = "audiophrases", email = "emonfor3@xtec.cat" }

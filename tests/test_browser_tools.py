@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from win_gemini_cli import cli, clipboard
+from win_gemini_cli.autopilot import NEON_FEATURE, GeminiAutopilot
 from win_gemini_cli.bridge import (
     BRIDGE_PROTOCOL,
     CLOSE_BUSY,
@@ -197,15 +198,18 @@ def test_e_shortcut_copies_last_picked_element(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(clipboard, "set_text", lambda text: published.append(text))
     monkeypatch.setattr(clipboard, "get_sequence_number", lambda: 1)
     bridge = FakeBridge()
-    ctx = _ctx(tmp_path, bridge)
-    runner = RelayRunner(ctx=ctx, mode=ApprovalMode.TIERED)
-    state = clipboard.ClipboardRelayState()
+    session = cli.RelaySession(
+        runner=RelayRunner(ctx=_ctx(tmp_path, bridge), mode=ApprovalMode.TIERED),
+        relay_state=clipboard.ClipboardRelayState(),
+        autopilot=GeminiAutopilot(bridge, enabled=False),
+        auto_watch=False,
+    )
 
-    assert cli._handle_command_action("e", runner, state, auto_watch=False)
+    assert cli._handle_command_action("e", session)
     assert published == []  # nothing picked yet
 
     bridge.last_picked = {"tab": TAB, "element": DETAIL}
-    assert cli._handle_command_action("e", runner, state, auto_watch=False)
+    assert cli._handle_command_action("e", session)
     assert len(published) == 1 and published[0].startswith("[BROWSER ELEMENT | win-gemini-relay/v1]")
 
 
@@ -219,7 +223,7 @@ def test_bridge_events_with_markup_in_origin_do_not_crash(capsys):
                 BridgeEvent("connected", {"extension_version": "[/oops]"}),
             ]
 
-    cli._print_bridge_events(Events())  # rich would raise MarkupError on unescaped closing tags
+    cli._process_bridge_events(Events())  # rich would raise MarkupError on unescaped closing tags
     out = capsys.readouterr().out
     assert "[/bogus]" in out and "[/oops]" in out
 
@@ -251,6 +255,17 @@ def test_manifest_references_existing_files():
     background = (EXT_DIR / "src" / "background.js").read_text(encoding="utf-8")
     inspector = re.search(r"INSPECTOR_FILE = '([^']+)'", background).group(1)
     assert (EXT_DIR / inspector).is_file()
+    neon = re.search(r"NEON_FILE = '([^']+)'", background).group(1)
+    assert (EXT_DIR / neon).is_file()
+    # The manifest loads the same Gemini content script that the worker injects into already-open tabs.
+    (gemini_script,) = [s for s in manifest["content_scripts"] if s["js"] == [neon]]
+    assert gemini_script["matches"] == ["https://gemini.google.com/*"]
+    # The frame-timer shim must run in the page's own world before Gemini's scripts load.
+    (page_script,) = [s for s in manifest["content_scripts"] if s.get("world") == "MAIN"]
+    assert page_script["matches"] == ["https://gemini.google.com/*"] and page_script["run_at"] == "document_start"
+    for script in manifest["content_scripts"]:
+        for rel in script["js"]:
+            assert (EXT_DIR / rel).is_file(), rel
 
 
 def test_js_constants_match_python():
@@ -262,6 +277,11 @@ def test_js_constants_match_python():
     assert f"EXTENSION_HEADER = '{EXTENSION_HEADER}'" in shared
     assert f"CLOSE_PROTOCOL_MISMATCH = {CLOSE_PROTOCOL_MISMATCH}" in shared
     inspector = (EXT_DIR / "src" / "inspector.js").read_text(encoding="utf-8")
-    for name, value in re.findall(r"(\w+): '(wg:[\w-]+)'", shared):
-        if name in {"picked", "pickCancelled"}:
-            assert f"'{value}'" in inspector, name
+    neon = (EXT_DIR / "src" / "neon.js").read_text(encoding="utf-8")
+    messages = dict(re.findall(r"(\w+): '(wg:[\w-]+)'", shared))
+    for name in ("picked", "pickCancelled"):
+        assert f"'{messages[name]}'" in inspector, name
+    # neon.js is a classic content script, so it repeats these instead of importing shared.js.
+    assert f"MSG_REPLY = '{messages['neonReply']}'" in neon
+    assert f"MSG_WAKE = '{messages['wake']}'" in neon
+    assert f"FEATURES = ['{NEON_FEATURE}']" in shared

@@ -1,0 +1,297 @@
+"""Tests for the Gemini autopilot: replies read from the Gemini tab, messages typed back, clipboard fallback."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from websockets.sync.client import connect
+
+from win_gemini_cli import cli, clipboard
+from win_gemini_cli.autopilot import GeminiAutopilot, reply_to_relay_text
+from win_gemini_cli.bridge import BRIDGE_PROTOCOL, BridgeError, BrowserBridge
+from win_gemini_cli.models import ApprovalMode, ExecutionContext
+from win_gemini_cli.protocol import parse_relay_message
+from win_gemini_cli.runner import RelayRunner
+
+CALL_JSON = '{\n  "protocol": "win-gemini-relay/v1",\n  "thought": "Read it",\n  "tool_calls": [{"id": "c1", "tool": "fs_read", "args": {"path": "hello.txt"}}]\n}'
+GEMINI_TAB = {"id": 41, "window_id": 1, "title": "Neon chat - Gemini", "url": "https://gemini.google.com/app/abc123"}
+
+
+def _reply(text: str = "", code: str | None = None, **extra: Any) -> dict[str, Any]:
+    """A neon_reply event as the extension sends it."""
+    data: dict[str, Any] = {
+        "tab": GEMINI_TAB,
+        "turn_id": "t1",
+        "chat_path": "/app/abc123",
+        "text": text,
+        "code_blocks": [{"lang": "json", "code": code + "\n"}] if code else [],
+        "prompt_is_relay": True,
+        "answered_send": True,
+        "finished_at": time.time() * 1000,
+    }
+    data.update(extra)
+    return data
+
+
+class FakeNeonBridge:
+    """Stands in for a connected extension 0.2+ (feature "neon")."""
+
+    def __init__(self, fail: str | None = None, features: tuple[str, ...] = ("neon",)) -> None:
+        self.fail = fail
+        self.features = features
+        self.sent: list[dict[str, Any]] = []
+        self.last_picked: dict | None = None
+        self.is_connected = True
+
+    def supports(self, feature: str) -> bool:
+        return feature in self.features
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 15.0) -> Any:
+        assert method == "neon.send", method
+        params = dict(params or {})
+        self.sent.append(params)
+        if self.fail:
+            raise BridgeError(self.fail)
+        tab_id = params.get("tab_id", 41)
+        return {
+            "tab": {**GEMINI_TAB, "id": tab_id},
+            "chat_path": params.get("chat_path") or "/app",
+            "submitted": params.get("submit", True),
+        }
+
+    def poll_events(self) -> list:
+        return []
+
+
+@pytest.fixture
+def clipboard_spy(monkeypatch) -> list[str]:
+    published: list[str] = []
+    monkeypatch.setattr(clipboard, "set_text", lambda text: published.append(text))
+    monkeypatch.setattr(clipboard, "get_sequence_number", lambda: 1)
+    return published
+
+
+def _session(tmp_path: Path, bridge: Any, *, enabled: bool = True, max_auto_turns: int = 30) -> cli.RelaySession:
+    (tmp_path / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")
+    ctx = ExecutionContext(cwd=tmp_path, captures_dir=tmp_path / "caps", session_dir=tmp_path / "logs", bridge=bridge)
+    return cli.RelaySession(
+        runner=RelayRunner(ctx=ctx, mode=ApprovalMode.TIERED),
+        relay_state=clipboard.ClipboardRelayState(),
+        autopilot=GeminiAutopilot(bridge, enabled=enabled, max_auto_turns=max_auto_turns),
+        auto_watch=True,
+    )
+
+
+# ---------------------------------------------------------------------------- reply text
+
+
+def test_reply_text_fences_code_blocks_again_for_the_parser():
+    data = _reply("Let me read it.\n\nJSON\n" + CALL_JSON, CALL_JSON)
+    text = reply_to_relay_text(data)
+    assert text.startswith("```json\n{")
+    parsed = parse_relay_message(text)
+    assert parsed.kind == "tool_calls" and parsed.tool_calls[0].tool == "fs_read"
+
+    # Gemini labels some blocks with a language the parser does not take as JSON; the fence stays bare.
+    odd = reply_to_relay_text(_reply("x", None, code_blocks=[{"lang": "code", "code": CALL_JSON}, "junk", {"code": " "}]))
+    assert odd.startswith("```\n{") and odd.count("```") == 2
+    assert parse_relay_message(odd).kind == "tool_calls"
+
+    assert reply_to_relay_text(_reply("All done: 3 files.")) == "All done: 3 files."
+
+
+# ---------------------------------------------------------------------------- autopilot routing
+
+
+def test_send_routes_to_new_chat_then_follows_the_relay_chat():
+    bridge = FakeNeonBridge()
+    ap = GeminiAutopilot(bridge)
+    assert ap.active
+
+    receipt = ap.send("bootstrap", new_chat=True)
+    assert bridge.sent[-1] == {"text": "bootstrap", "submit": True, "timeout_ms": 120000, "new_chat": True}
+    assert (receipt.tab_id, receipt.chat_path, receipt.submitted) == (41, "/app", True)
+
+    ap.note_reply(_reply("ok", tab={**GEMINI_TAB, "id": 52}, chat_path="/app/zzz"))
+    ap.send("tool result")
+    assert bridge.sent[-1]["tab_id"] == 52 and bridge.sent[-1]["chat_path"] == "/app/zzz"
+    assert "new_chat" not in bridge.sent[-1]
+
+    # Filling the box for the user does not move the relay to another chat.
+    bridge.sent.clear()
+    ap.send("element", submit=False)
+    assert bridge.sent[-1]["submit"] is False and ap.tab_id == 52
+
+
+def test_autopilot_needs_a_connected_extension_with_the_neon_feature():
+    assert not GeminiAutopilot(None).active
+    old = FakeNeonBridge(features=())
+    ap = GeminiAutopilot(old)
+    assert not ap.active and ap.extension_too_old
+    gone = FakeNeonBridge()
+    gone.is_connected = False
+    assert not GeminiAutopilot(gone).available
+    assert not GeminiAutopilot(FakeNeonBridge(), enabled=False).active
+
+
+def test_stale_replies_and_cross_source_duplicates():
+    ap = GeminiAutopilot(FakeNeonBridge())
+    assert ap.is_stale(_reply(finished_at=(ap.started_at - 60) * 1000))
+    assert not ap.is_stale(_reply())
+
+    assert not ap.seen_from_other_source(CALL_JSON, "gemini")
+    assert not ap.seen_from_other_source(CALL_JSON, "gemini")  # Neon retrying the same call still runs
+    compact = json.dumps(json.loads(CALL_JSON))  # what Copy might give, whitespace aside
+    assert ap.seen_from_other_source(compact, "clipboard")
+    assert not ap.seen_from_other_source(None, "clipboard")
+
+
+# ---------------------------------------------------------------------------- the CLI loop
+
+
+def test_reply_from_gemini_runs_tools_and_types_the_result_back(tmp_path: Path, clipboard_spy: list[str]):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+
+    cli._handle_neon_reply(session, _reply("Let me look.", CALL_JSON))
+
+    assert len(bridge.sent) == 1
+    sent = bridge.sent[0]
+    assert sent["text"].startswith("[WINDOWS TOOL RESULT | win-gemini-relay/v1]")
+    assert "win-gemini-ok" in sent["text"]
+    assert sent["tab_id"] == 41 and sent["chat_path"] == "/app/abc123"  # back to the chat it came from
+    assert clipboard_spy == []  # nothing to paste by hand
+    assert session.relay_state.last_outbound_text == sent["text"]  # [r] can still copy it
+    assert session.autopilot.auto_turns == 1
+
+    # The user also clicked Copy in Gemini out of habit: the same JSON must not run twice.
+    session.relay_state.seen_inbound_hashes.clear()
+    cli._handle_inbound_text(CALL_JSON, session, source="clipboard")
+    assert len(bridge.sent) == 1 and session.runner.total_calls == 1
+
+    # [p] is an explicit request, so it runs again.
+    cli._handle_inbound_text(CALL_JSON, session, source="manual")
+    assert session.runner.total_calls == 2
+
+
+def test_final_answer_is_shown_and_nothing_is_sent(tmp_path: Path, clipboard_spy: list[str], capsys):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    cli._handle_neon_reply(session, _reply("The repo has 3 files [/bold] and a README."))
+    out = capsys.readouterr().out
+    assert "The repo has 3 files [/bold] and a README." in out and "Neon is done" in out
+    assert bridge.sent == [] and clipboard_spy == []
+
+
+def test_replies_are_ignored_when_stale_or_with_the_autopilot_off(tmp_path: Path, clipboard_spy: list[str]):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    cli._handle_neon_reply(session, _reply("x", CALL_JSON, finished_at=1000))
+    session.autopilot.enabled = False
+    cli._handle_neon_reply(session, _reply("x", CALL_JSON))
+    assert session.runner.total_calls == 0 and bridge.sent == []
+
+
+def test_send_failure_falls_back_to_the_clipboard(tmp_path: Path, clipboard_spy: list[str], capsys):
+    bridge = FakeNeonBridge(fail="The Gemini tab gemini-cli was using now shows a different chat.")
+    session = _session(tmp_path, bridge)
+    cli._handle_neon_reply(session, _reply("", CALL_JSON))
+    assert len(bridge.sent) == 1
+    assert len(clipboard_spy) == 1 and "win-gemini-ok" in clipboard_spy[0]
+    out = capsys.readouterr().out
+    assert "different chat" in out and "Ctrl+V" in out
+
+
+def test_malformed_json_gets_a_few_automatic_corrections_then_the_clipboard(tmp_path: Path, clipboard_spy: list[str]):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    broken = '{"protocol": "win-gemini-relay/v1", "tool_calls": [{"id": "c1", "tool": "fs_read", "args": {"path": }}]}'
+    for attempt in range(cli.MAX_AUTO_PARSE_RETRIES + 1):
+        cli._handle_neon_reply(session, _reply(f"try {attempt}", broken, turn_id=f"t{attempt}"))
+    assert len(bridge.sent) == cli.MAX_AUTO_PARSE_RETRIES
+    assert all(s["text"].startswith("[RELAY PARSE ERROR") for s in bridge.sent)
+    assert len(clipboard_spy) == 1 and clipboard_spy[0].startswith("[RELAY PARSE ERROR")
+
+    cli._handle_neon_reply(session, _reply("fixed", CALL_JSON))  # a good reply resets the count
+    assert session.parse_errors_in_row == 0
+
+
+def test_autopilot_pauses_after_max_turns_and_g_resumes(tmp_path: Path, clipboard_spy: list[str]):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge, max_auto_turns=2)
+    for n in range(3):
+        cli._handle_neon_reply(session, _reply("", CALL_JSON.replace("hello.txt", f"hello.txt?{n}")))
+    assert len(bridge.sent) == 2
+    assert not session.autopilot.enabled
+    assert len(clipboard_spy) == 1 and session.held_outbound is not None
+
+    assert cli._handle_command_action("g", session)
+    assert session.autopilot.enabled and session.autopilot.auto_turns == 0
+    assert len(bridge.sent) == 3 and session.held_outbound is None
+
+
+def test_user_commands_go_through_gemini(tmp_path: Path, clipboard_spy: list[str], monkeypatch):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "list the scripts")
+    assert cli._handle_command_action("t", session)
+    assert bridge.sent[-1]["text"].startswith("[USER TASK | win-gemini-relay/v1]")
+    assert bridge.sent[-1].get("submit") is True
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    assert cli._handle_command_action("b", session)
+    assert bridge.sent[-1].get("new_chat") is True
+    assert bridge.sent[-1]["text"].startswith("# WIN-GEMINI-RELAY BOOTSTRAP")
+
+    bridge.last_picked = {"tab": {"id": 3, "title": "Quiz", "url": "https://example.com/"}, "element": {"tag": "button"}}
+    assert cli._handle_command_action("e", session)
+    assert bridge.sent[-1]["submit"] is False
+    assert bridge.sent[-1]["text"].startswith("[BROWSER ELEMENT | win-gemini-relay/v1]")
+    assert clipboard_spy == []
+
+    assert cli._handle_command_action("g", session)
+    assert not session.autopilot.enabled
+    assert cli._handle_command_action("e", session)
+    assert len(clipboard_spy) == 1  # autopilot off: back to copy and paste
+
+
+def test_manual_mode_main_keeps_the_clipboard_relay(tmp_path: Path, clipboard_spy: list[str], monkeypatch):
+    monkeypatch.setenv("WIN_GEMINI_DATA_DIR", str(tmp_path / "appdata"))
+    (tmp_path / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")
+    inputs = iter(["g", "q"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    # Bridge on (port 0 = any free port), but --manual: the autopilot stays off and [g] still works.
+    rc = cli.main(["--cwd", str(tmp_path), "--manual", "--no-clipboard-init", "--bridge-port", "0"])
+    assert rc == 0
+
+
+# ---------------------------------------------------------------------------- bridge wire format
+
+
+def test_bridge_records_features_and_queues_neon_replies():
+    origin = "chrome-extension://testextensionid"
+    bridge = BrowserBridge(port=0, allowed_origins={origin})
+    bridge.start()
+    try:
+        with connect(bridge.url, origin=origin, open_timeout=3) as ws:
+            ws.recv(timeout=3)  # welcome
+            ws.send(json.dumps({"type": "hello", "protocol": BRIDGE_PROTOCOL, "extension_version": "0.2.0", "features": ["neon", 7]}))
+            reply = _reply("hi", CALL_JSON)
+            ws.send(json.dumps({"type": "event", "event": "neon_reply", "data": reply}))
+            deadline = time.monotonic() + 3
+            events: list = []
+            while time.monotonic() < deadline and not any(e.kind == "neon_reply" for e in events):
+                events += bridge.poll_events()
+                time.sleep(0.01)
+            assert bridge.supports("neon") and not bridge.supports("other")
+            assert bridge.client_info["features"] == ["neon"]
+            (neon,) = [e for e in events if e.kind == "neon_reply"]
+            assert neon.data["code_blocks"][0]["code"].startswith("{")
+    finally:
+        bridge.stop()
+    assert not bridge.supports("neon")

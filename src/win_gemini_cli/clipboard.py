@@ -188,6 +188,11 @@ class ClipboardRelayState:
         self.last_outbound_hash = _hash_text(text)
         self.last_seq = get_sequence_number()
 
+    def remember_outbound(self, text: str) -> None:
+        """Record a message delivered some other way (typed into Gemini) so [r] can still copy it."""
+        self.last_outbound_text = text
+        self.last_outbound_hash = _hash_text(text)
+
     def sync_sequence(self) -> None:
         """Advance stored sequence number to current clipboard state without processing it."""
         self.last_seq = get_sequence_number()

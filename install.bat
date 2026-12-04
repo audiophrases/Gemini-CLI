@@ -194,12 +194,15 @@ echo   1. In Chrome open chrome://extensions and turn on Developer mode ^(top ri
 echo   2. Click "Load unpacked" and select this folder ^(path copied to clipboard^):
 echo        %EXT_DIR%
 echo   3. Keep this folder in place: Chrome loads the extension from it.
+echo   4. Reload any open gemini.google.com tab.
+echo Already loaded? Click its reload icon in chrome://extensions, then reload your Gemini tabs.
 <nul set /p "=%EXT_DIR%" | clip
 start "" explorer "%EXT_DIR%"
 goto extension_done
 
 :extension_update
-echo If the extension changed, click its reload icon in chrome://extensions ^(or restart Chrome^).
+echo If the extension changed, click its reload icon in chrome://extensions ^(or restart Chrome^),
+echo then reload your gemini.google.com tabs.
 echo   Folder: %EXT_DIR%
 
 :extension_done

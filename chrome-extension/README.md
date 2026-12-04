@@ -1,23 +1,45 @@
 # Win-Gemini Bridge (Chrome extension)
 
-Lets the local `gemini-cli` relay inspect pages in your Chrome over a localhost WebSocket:
+Connects your Chrome to the local `gemini-cli` relay over a localhost WebSocket:
 
-- **You** pick an element (toolbar popup or **Alt+Shift+P**); it appears in the `gemini-cli` terminal, and **[e]** copies its details for Neon.
-- **Neon** can call `browser_tabs`, `browser_query`, `browser_inspect` and `browser_pick` like any other relay tool.
+- **Gemini autopilot:** `gemini-cli` types its messages (bootstrap prompt, tool results, your follow-up tasks) into the Gemini chat itself, and the extension reports each of Neon's finished replies back to it. No more copying and pasting between the terminal and Chrome.
+- **Element picking:** pick an element (toolbar popup or **Alt+Shift+P**) and press **[e]** in `gemini-cli` to put its details in Gemini's prompt box.
+- **Browser tools:** Neon can call `browser_tabs`, `browser_query`, `browser_inspect` and `browser_pick` like any other relay tool.
 
 ## Install (unpacked)
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and choose this `chrome-extension/` folder.
 3. Check that the ID is `jfhjphlnkfcilhmaibgmbecopnpndnij`. The `key` in `manifest.json` pins it, and `gemini-cli` only accepts connections from that origin.
-4. Optional: to inspect `file://` pages, open the extension's **Details** and enable **Allow access to file URLs**.
+4. Reload any Gemini tab that was already open, so it gets the extension's Gemini scripts.
+5. Optional: to inspect `file://` pages, open the extension's **Details** and enable **Allow access to file URLs**.
+
+**Updating:** after pulling a new version, click the extension's reload icon in `chrome://extensions`, reload your Gemini tabs, and re-run `install.bat` so `gemini-cli` matches (its banner shows its version).
 
 ## Use
 
-1. Start `gemini-cli` in a terminal. The banner shows `Chrome bridge: ws://127.0.0.1:17337`.
-2. The extension connects within about 30 s; click its icon to connect immediately. A green **ON** badge means it's connected, and the terminal prints `✓ Chrome extension connected`.
-3. To hand Neon an element yourself, click **Pick an element** in the popup (or press **Alt+Shift+P**), hover, then click. You can also use **↑ / ↓** to move to the parent or child, **Enter** to confirm and **Esc** to cancel. The terminal shows the element; press **[e]** to copy a `[BROWSER ELEMENT]` block, then paste it into Neon.
-4. To let Neon ask, have it call `browser_pick`. The picker opens in the active tab and follows you when you switch tabs. Clicking an element sends the details straight back as the tool result.
+1. Make sure Chrome is signed in to Gemini and the mode picker shows the model you want (for example Neon).
+2. Start `gemini-cli` in a terminal and type your first task. If the extension isn't connected yet, `gemini-cli` waits for it; switching to your Gemini tab or clicking the extension's icon connects it at once. Press any key to use the clipboard instead.
+3. `gemini-cli` opens a new Gemini chat (it reuses a blank one if one is open) and sends the bootstrap prompt with your task.
+4. From then on it runs by itself. Neon's tool calls run in the terminal; `[write]`, `[exec]` and `[desktop]` calls still wait for your approval there, as before. The results are typed back into the same chat. When Neon answers without a tool call, the terminal shows the answer.
+5. Press **[t]** in the terminal for a follow-up task, or just type in the Gemini chat yourself: when Neon answers with a tool call, it's picked up either way.
+
+| Key | What it does |
+| --- | --- |
+| **[t]** | Send a follow-up task to the relay chat. |
+| **[b]** | Start over: send the bootstrap prompt to a new chat. |
+| **[e]** | Put the last picked element in Gemini's prompt box (not sent), so you can add your question and press Enter. |
+| **[g]** | Turn the Gemini autopilot off or on. When off, everything goes through the clipboard as before. |
+| **[s]** | Tools, stats, and the autopilot's state, including the Gemini tabs it can see. |
+| **[r]** | Copy the last outbound message to the clipboard, for pasting it yourself. |
+
+If the extension isn't connected, or a message can't be typed into Gemini (the tab was closed, it now shows another chat, or the prompt box already holds unsent text), that message goes to the clipboard instead and the terminal says why. Nothing you typed yourself in Gemini's prompt box is ever overwritten.
+
+### Element picker
+
+1. Click **Pick an element** in the popup (or press **Alt+Shift+P**), hover, then click. **↑ / ↓** move to the parent or child, **Enter** confirms and **Esc** cancels.
+2. The terminal shows the element. Press **[e]**: Chrome switches to Gemini with the element in the prompt box. Add your question and send.
+3. To let Neon ask instead, have it call `browser_pick`. The picker opens in the active tab and follows you when you switch tabs. Clicking an element sends the details straight back as the tool result.
 
 While the picker is open, clicks on the page are swallowed, so picking a button doesn't press it. If you click to focus the Chrome window after coming back from the terminal, that click doesn't count as a pick.
 
@@ -37,6 +59,8 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 | Where | Setting |
 | --- | --- |
 | `gemini-cli --bridge-port N` (or `WIN_GEMINI_BRIDGE_PORT`) | Port to listen on (default `17337`). Set the same port in the popup under **Connection**. |
+| `gemini-cli --no-autopilot` | Keep the extension for picking and browser tools only; relay messages through the clipboard. |
+| `gemini-cli --max-auto-turns N` | Pause the autopilot after N tool-result turns in a row without you (default 30). **[g]** resumes it. |
 | `gemini-cli --no-bridge` | Don't listen at all. The `browser_*` tools then report that the bridge is off. |
 | `gemini-cli --bridge-allow-origin chrome-extension://<id>` | Trust another extension ID, for example if you change the manifest `key`. |
 
@@ -45,7 +69,10 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 - `gemini-cli` binds `127.0.0.1` only, with an exclusive port bind on Windows.
 - Handshakes without the pinned `chrome-extension://…` origin get HTTP 403. Web pages can't forge that header, and DNS-rebinding pages present their own origin. Rejected origins are reported once in the terminal.
 - Only one Chrome profile is served at a time. A second profile is refused with close code 4002.
-- Nothing is injected into pages until it's needed. The inspector runs in Chrome's isolated world, in the top frame only.
+- **What the Gemini script reports:** only finished replies that belong to the relay: replies to a message `gemini-cli` sent, replies to a prompt starting with one of the relay's own headers, and replies containing relay tool-call JSON. Your other Gemini conversations are never sent to `gemini-cli`. Chats that load from history are never replayed, and `gemini-cli` ignores replies that finished before it started.
+- The same tool-call JSON arriving from both the Gemini tab and the clipboard (if you also click Copy) runs only once.
+- To keep a runaway loop in check, the autopilot pauses after `--max-auto-turns` turns in a row, and malformed JSON gets at most 3 automatic correction requests.
+- On other sites, nothing is injected until it's needed. The inspector runs in Chrome's isolated world, in the top frame only.
 - Before anything leaves the page, the following are redacted:
   - values of password fields, hidden inputs and fields that look secret (by name, id or autocomplete);
   - attributes named like tokens, CSRF, secrets, nonces or API keys;
@@ -55,6 +82,9 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 
 ## Limitations
 
+- The autopilot drives Gemini's web page the way you would, so a redesign of gemini.google.com can break it until the selectors in `src/neon.js` are updated. When that happens, messages fall back to the clipboard, and **[s]** lists the Gemini tabs with what the extension could find in each.
+- Chrome pauses animation frames in hidden tabs (a minimized window, or one fully covered by the terminal), and Gemini only finishes updating its page on them. `src/neon-page.js` runs those callbacks on a timer while the tab is hidden, so the autopilot keeps working there, a little slower. It's loaded when a Gemini tab opens, so reload Gemini tabs that were open before the extension was installed or updated. Sending also brings the relay chat to the front of its window, without taking focus away from the terminal.
+- Screenshots still need a manual step: press **[i]** to copy one and paste it into Gemini.
 - Chrome blocks extensions on `chrome://` pages, the Chrome Web Store and other extensions' pages. The tools say so in their error.
 - Only the top frame is inspected. Iframe contents and closed shadow roots are out of reach. Picks inside open shadow roots are supported, with a selector relative to the shadow root plus the host chain.
 - A selector is unique when it's generated; dynamic pages can invalidate it later.
@@ -65,17 +95,21 @@ Before each connection attempt, the extension sends a plain `GET /probe`, which 
 
 The protocol uses one JSON object per text frame. `src/win_gemini_cli/bridge.py` has the full description; in short:
 
-- **CLI → extension:** `welcome`, then `request {id, method, params}` with methods `tabs.list`, `dom.query`, `dom.inspect` and `dom.pick`.
-- **Extension → CLI:** `hello`, then `response {id, ok, result|error}`, `event element_picked {tab, element}`, and a `ping` every 20 s, which keeps the MV3 service worker alive.
+- **CLI → extension:** `welcome`, then `request {id, method, params}` with methods `tabs.list`, `dom.query`, `dom.inspect`, `dom.pick`, and (feature `neon`) `neon.send` and `neon.status`.
+- **Extension → CLI:** `hello` (with `features`), then `response {id, ok, result|error}`, `event element_picked {tab, element}`, `event neon_reply {tab, chat_path, text, code_blocks, …}`, and a `ping` every 20 s, which keeps the MV3 service worker alive.
 
-The tests in `tests/test_browser_tools.py` check that the shared constants in `src/shared.js` match the Python side and that the manifest key still derives the trusted ID.
+New abilities are announced in `hello.features` rather than by bumping the protocol: an older extension answers unknown methods with an error (so `gemini-cli` falls back to the clipboard), and an older `gemini-cli` ignores events it doesn't know.
+
+The tests in `tests/test_browser_tools.py` check that the shared constants in `src/shared.js` (and those repeated in `src/neon.js`) match the Python side and that the manifest key still derives the trusted ID.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `manifest.json` | MV3 manifest, including the pinned `key` and the Alt+Shift+P command. |
-| `src/background.js` | Service worker: the WebSocket client with reconnect alarm, request dispatch and pick sessions. |
+| `manifest.json` | MV3 manifest, including the pinned `key`, the Gemini content scripts and the Alt+Shift+P command. |
+| `src/background.js` | Service worker: the WebSocket client with reconnect alarm, request dispatch, pick sessions and the Gemini relay (which tab, new chats, forwarding replies). |
+| `src/neon.js` | Content script on gemini.google.com: types messages into the chat and reports finished relay replies. |
+| `src/neon-page.js` | Runs in Gemini's own page world: keeps animation-frame callbacks running while the tab is hidden. |
 | `src/inspector.js` | Injected on demand: queries, element descriptions, redaction and the picker overlay. |
 | `src/popup.*` | Toolbar popup: status, Pick button, last picked element and port setting. |
 | `src/shared.js` | Constants shared by the service worker and the popup. |
