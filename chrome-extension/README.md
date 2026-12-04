@@ -61,6 +61,8 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 
 ## Wire protocol (`win-gemini-bridge/v1`)
 
+Before each connection attempt, the extension sends a plain `GET /probe`, which `gemini-cli` answers with the protocol name. It opens the WebSocket only if that succeeds, because Chrome lists every refused WebSocket on the extension's Errors page while a refused `fetch` stays silent. The probe also lets the popup tell "not running" apart from "wrong extension ID" and "port taken by another program". Chrome sends no `Origin` header on an extension's `fetch`, so the probe identifies the extension with an `X-Win-Gemini-Extension` header instead. That header is honoured only on `/probe`; the WebSocket handshake still requires the real `Origin`.
+
 The protocol uses one JSON object per text frame. `src/win_gemini_cli/bridge.py` has the full description; in short:
 
 - **CLI → extension:** `welcome`, then `request {id, method, params}` with methods `tabs.list`, `dom.query`, `dom.inspect` and `dom.pick`.
