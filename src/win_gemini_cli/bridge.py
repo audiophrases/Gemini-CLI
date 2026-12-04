@@ -1,0 +1,332 @@
+"""Localhost WebSocket bridge between gemini-cli and the companion Chrome extension.
+
+The CLI listens on ``ws://127.0.0.1:<port>``; the extension's service worker connects to it.
+Only the pinned extension origin may connect (browsers always send ``Origin`` on WebSocket
+handshakes and pages cannot forge it), and only one browser session is served at a time.
+
+Wire format: one JSON object per text frame.
+
+Server -> extension
+  {"type": "welcome", "protocol": BRIDGE_PROTOCOL, "server": "...", "version": "..."}
+  {"type": "request", "id": "r1", "method": "dom.query", "params": {...}}
+  {"type": "pong", "t": ...}
+Extension -> server
+  {"type": "hello", "protocol": BRIDGE_PROTOCOL, "extension_version": "...", "user_agent": "..."}
+  {"type": "response", "id": "r1", "ok": true, "result": {...}}  |  {"ok": false, "error": "..."}
+  {"type": "event", "event": "element_picked", "data": {"tab": {...}, "element": {...}}}
+  {"type": "ping", "t": ...}
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import queue
+import socket
+import threading
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from typing import Any
+
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
+from websockets.sync.server import Server, ServerConnection, serve
+
+from . import __version__
+
+BRIDGE_PROTOCOL = "win-gemini-bridge/v1"
+DEFAULT_BRIDGE_PORT = 17337
+# Pinned by the public "key" in chrome-extension/manifest.json (see tests/test_browser_tools.py).
+DEFAULT_EXTENSION_ID = "jfhjphlnkfcilhmaibgmbecopnpndnij"
+
+CLOSE_BUSY = 4002
+CLOSE_PROTOCOL_MISMATCH = 4003
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+_logger = logging.getLogger("win_gemini_cli.bridge")
+# websockets logs handshake noise; keep it off the Rich console unless someone configures logging.
+_logger.addHandler(logging.NullHandler())
+
+
+def extension_origin(extension_id: str) -> str:
+    """Return the WebSocket ``Origin`` header value Chrome sends for an extension ID."""
+    return f"chrome-extension://{extension_id}"
+
+
+class BridgeError(RuntimeError):
+    """Raised when a request to the Chrome extension cannot be completed."""
+
+
+class BridgeNotConnected(BridgeError):
+    """Raised when no Chrome extension is connected to the bridge."""
+
+
+@dataclass(slots=True)
+class BridgeEvent:
+    """Something the CLI should surface: connections, picks, rejected handshakes."""
+
+    kind: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class _PendingRequest:
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: str | None = None
+
+
+def _bind_listener(host: str, port: int) -> socket.socket:
+    """Bind a listening socket that no other process can share (Windows allows port sharing otherwise)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen()
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class BrowserBridge:
+    """Background WebSocket server that lets gemini-cli query the Chrome extension and receive its events."""
+
+    def __init__(
+        self,
+        port: int = DEFAULT_BRIDGE_PORT,
+        host: str = "127.0.0.1",
+        allowed_origins: set[str] | frozenset[str] | None = None,
+        server_name: str = "gemini-cli",
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.allowed_origins = frozenset(allowed_origins or {extension_origin(DEFAULT_EXTENSION_ID)})
+        self.server_name = server_name
+        self.last_picked: dict[str, Any] | None = None
+
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._conn: ServerConnection | None = None
+        self._client_info: dict[str, Any] | None = None
+        self._pending: dict[str, _PendingRequest] = {}
+        self._ids = itertools.count(1)
+        self._events: queue.Queue[BridgeEvent] = queue.Queue()
+        self._reported_origins: set[str] = set()
+        self._busy_reported = False
+        self._server: Server | None = None
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @property
+    def url(self) -> str:
+        return f"ws://{self.host}:{self.port}"
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._conn is not None and self._client_info is not None
+
+    @property
+    def client_info(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._client_info) if self._client_info is not None else None
+
+    def start(self) -> None:
+        """Bind and start serving in a daemon thread. Raises OSError if the port is unavailable."""
+        if self._server is not None:
+            return
+        sock = _bind_listener(self.host, self.port)
+        self.port = sock.getsockname()[1]
+        self._server = serve(
+            self._handle_connection,
+            sock=sock,
+            process_request=self._check_origin,
+            max_size=MAX_MESSAGE_BYTES,
+            server_header=f"{self.server_name}/{__version__}",
+            logger=_logger,
+        )
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name="gemini-cli-browser-bridge",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Close the extension connection and the listener. Safe to call more than once."""
+        server, self._server = self._server, None
+        if server is None:
+            return
+        server.shutdown()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+        self._fail_all_pending("gemini-cli's browser bridge stopped.")
+
+    # ------------------------------------------------------------------ public API
+
+    def poll_events(self) -> list[BridgeEvent]:
+        """Drain events queued by the server thread (non-blocking)."""
+        events: list[BridgeEvent] = []
+        while True:
+            try:
+                events.append(self._events.get_nowait())
+            except queue.Empty:
+                return events
+
+    def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> Any:
+        """Send a request to the extension and block until it answers, fails, or times out."""
+        with self._lock:
+            conn = self._conn if self._client_info is not None else None
+            if conn is None:
+                raise BridgeNotConnected(
+                    f"The Chrome extension is not connected to gemini-cli's browser bridge ({self.url}). "
+                    "Ask the user to make sure the Win-Gemini Bridge extension is installed and enabled "
+                    "(load it unpacked from the repo's chrome-extension/ folder) and to click its toolbar icon "
+                    "to reconnect."
+                )
+            req_id = f"r{next(self._ids)}"
+            pending = _PendingRequest()
+            self._pending[req_id] = pending
+
+        try:
+            try:
+                self._send(conn, {"type": "request", "id": req_id, "method": method, "params": params or {}})
+            except ConnectionClosed as exc:
+                raise BridgeError("The Chrome extension disconnected before the request could be sent.") from exc
+            if not pending.done.wait(timeout):
+                raise BridgeError(f"Timed out after {timeout:g}s waiting for the Chrome extension to answer '{method}'.")
+            if pending.error is not None:
+                raise BridgeError(pending.error)
+            return pending.result
+        finally:
+            with self._lock:
+                self._pending.pop(req_id, None)
+
+    # ------------------------------------------------------------------ server internals
+
+    def _check_origin(self, connection: ServerConnection, request: Request) -> Response | None:
+        origin = request.headers.get("Origin")
+        if origin in self.allowed_origins:
+            return None
+        shown = origin or "(none)"
+        with self._lock:
+            first_time = shown not in self._reported_origins
+            self._reported_origins.add(shown)
+        if first_time:
+            self._events.put(BridgeEvent("origin_rejected", {"origin": shown}))
+        return connection.respond(HTTPStatus.FORBIDDEN, "Origin not allowed.\n")
+
+    def _handle_connection(self, conn: ServerConnection) -> None:
+        with self._lock:
+            busy = self._conn is not None
+            if not busy:
+                self._conn = conn
+                self._client_info = None
+            report_busy = busy and not self._busy_reported
+            if report_busy:
+                self._busy_reported = True
+        if busy:
+            if report_busy:
+                self._events.put(BridgeEvent("busy_rejected", {}))
+            conn.close(CLOSE_BUSY, "gemini-cli is already connected to another browser profile")
+            return
+
+        try:
+            self._send(
+                conn,
+                {
+                    "type": "welcome",
+                    "protocol": BRIDGE_PROTOCOL,
+                    "server": self.server_name,
+                    "version": __version__,
+                },
+            )
+            for raw in conn:
+                self._on_message(conn, raw)
+        except ConnectionClosed:
+            pass
+        finally:
+            with self._lock:
+                was_current = self._conn is conn
+                info = self._client_info
+                if was_current:
+                    self._conn = None
+                    self._client_info = None
+                    self._busy_reported = False
+            if was_current:
+                self._fail_all_pending("The Chrome extension disconnected before answering.")
+                if info is not None:
+                    self._events.put(BridgeEvent("disconnected", info))
+
+    def _on_message(self, conn: ServerConnection, raw: str | bytes) -> None:
+        if not isinstance(raw, str):
+            return
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(msg, dict):
+            return
+
+        kind = msg.get("type")
+        if kind == "ping":
+            self._send(conn, {"type": "pong", "t": msg.get("t")})
+        elif kind == "hello":
+            info = {
+                "protocol": msg.get("protocol"),
+                "extension_version": msg.get("extension_version"),
+                "user_agent": msg.get("user_agent"),
+            }
+            if info["protocol"] != BRIDGE_PROTOCOL:
+                self._events.put(BridgeEvent("protocol_mismatch", info))
+                conn.close(CLOSE_PROTOCOL_MISMATCH, f"gemini-cli expects {BRIDGE_PROTOCOL}")
+                return
+            with self._lock:
+                self._client_info = info
+            self._events.put(BridgeEvent("connected", info))
+        elif kind == "response":
+            self._resolve(msg)
+        elif kind == "event":
+            data = msg.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            if msg.get("event") == "element_picked":
+                self.last_picked = data
+                self._events.put(BridgeEvent("element_picked", data))
+
+    def _resolve(self, msg: dict[str, Any]) -> None:
+        with self._lock:
+            pending = self._pending.get(str(msg.get("id")))
+        if pending is None:
+            return  # late answer to a request that already timed out
+        if msg.get("ok"):
+            pending.result = msg.get("result")
+        else:
+            pending.error = str(msg.get("error") or "The Chrome extension reported an unknown error.")
+        pending.done.set()
+
+    def _fail_all_pending(self, reason: str) -> None:
+        with self._lock:
+            pending = list(self._pending.values())
+        for item in pending:
+            if not item.done.is_set():
+                item.error = reason
+                item.done.set()
+
+    def _send(self, conn: ServerConnection, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload, ensure_ascii=False)
+        with self._send_lock:
+            conn.send(data)

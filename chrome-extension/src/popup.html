@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Win-Gemini Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <img src="../icons/icon32.png" alt="" width="20" height="20">
+    <h1>Win-Gemini Bridge</h1>
+    <span class="version" id="version"></span>
+  </header>
+
+  <section class="status" id="status" data-state="disconnected" aria-live="polite">
+    <span class="dot" aria-hidden="true"></span>
+    <div>
+      <p class="status-title" id="status-title">Not connected</p>
+      <p class="status-detail" id="status-detail"></p>
+    </div>
+  </section>
+
+  <button type="button" class="primary" id="pick">
+    <span>Pick an element</span>
+    <kbd id="shortcut" hidden></kbd>
+  </button>
+  <p class="error" id="error" role="alert" hidden></p>
+
+  <section class="picked" id="picked" hidden>
+    <h2>Last picked</h2>
+    <p class="picked-head"><span class="tag" id="picked-tag"></span> <span class="picked-page" id="picked-page"></span></p>
+    <code class="selector" id="picked-selector"></code>
+    <p class="picked-text" id="picked-text"></p>
+    <div class="row">
+      <button type="button" id="copy-selector">Copy selector</button>
+      <button type="button" id="send-picked">Send to gemini-cli</button>
+      <span class="sent" id="picked-sent"></span>
+    </div>
+  </section>
+
+  <details class="settings">
+    <summary>Connection</summary>
+    <form class="row" id="port-form">
+      <label for="port">gemini-cli port</label>
+      <input id="port" type="number" min="1" max="65535" required>
+      <button type="submit">Save</button>
+      <button type="button" id="reconnect">Reconnect</button>
+    </form>
+    <p class="hint">Run <code>gemini-cli</code> in a terminal. It listens on 127.0.0.1; match its <code>--bridge-port</code> if you changed it.</p>
+  </details>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

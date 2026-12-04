@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+if TYPE_CHECKING:
+    from .bridge import BrowserBridge
 
 
 class RiskLevel(str, Enum):
@@ -33,6 +36,7 @@ class ExecutionContext:
     captures_dir: Path
     session_dir: Path
     default_shell: str = "pwsh"
+    bridge: BrowserBridge | None = None  # Chrome extension link; None when --no-bridge
 
 
 @dataclass(slots=True)

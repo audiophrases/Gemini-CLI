@@ -2,7 +2,6 @@
 name = "win-gemini-cli"
 version = "0.1.0"
 description = "Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com)"
-readme = "README.md"
 authors = [
     { name = "audiophrases", email = "emonfor3@xtec.cat" }
 ]
@@ -12,6 +11,7 @@ dependencies = [
     "httpx>=0.27.0",
     "pillow>=11.0.0",
     "rich>=13.9.0",
+    "websockets>=14.0",
 ]
 
 [project.scripts]

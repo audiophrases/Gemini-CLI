@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..models import ToolSpec
+from .browser import BROWSER_TOOLS
 from .desktop import DESKTOP_TOOLS
 from .filesystem import FILESYSTEM_TOOLS
 from .git_tools import GIT_TOOLS
@@ -20,6 +21,7 @@ def get_all_tools() -> list[ToolSpec]:
         *SYSTEM_TOOLS,
         *DESKTOP_TOOLS,
         *WEB_TOOLS,
+        *BROWSER_TOOLS,
     ]
 
 

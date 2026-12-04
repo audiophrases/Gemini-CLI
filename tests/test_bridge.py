@@ -1,0 +1,196 @@
+"""Tests for the localhost WebSocket bridge, driven by a real WebSocket client posing as the extension."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from contextlib import contextmanager
+
+import pytest
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.sync.client import connect
+
+from win_gemini_cli.bridge import (
+    BRIDGE_PROTOCOL,
+    CLOSE_BUSY,
+    CLOSE_PROTOCOL_MISMATCH,
+    BridgeError,
+    BridgeNotConnected,
+    BrowserBridge,
+)
+
+ORIGIN = "chrome-extension://testextensionid"
+
+
+@pytest.fixture
+def bridge():
+    b = BrowserBridge(port=0, allowed_origins={ORIGIN})
+    b.start()
+    try:
+        yield b
+    finally:
+        b.stop()
+
+
+def _wait_for_event(bridge: BrowserBridge, kind: str, timeout: float = 3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for event in bridge.poll_events():
+            if event.kind == kind:
+                return event
+        time.sleep(0.01)
+    raise AssertionError(f"no {kind!r} event within {timeout}s")
+
+
+@contextmanager
+def _connect_extension(bridge: BrowserBridge):
+    with connect(bridge.url, origin=ORIGIN, open_timeout=3) as ws:
+        welcome = json.loads(ws.recv(timeout=3))
+        assert welcome["type"] == "welcome"
+        assert welcome["protocol"] == BRIDGE_PROTOCOL
+        ws.send(json.dumps({"type": "hello", "protocol": BRIDGE_PROTOCOL, "extension_version": "9.9.9", "user_agent": "test"}))
+        _wait_for_event(bridge, "connected")
+        yield ws
+
+
+def _request_in_thread(bridge: BrowserBridge, method: str, params: dict, timeout: float = 3.0):
+    box: dict = {}
+
+    def run():
+        try:
+            box["result"] = bridge.request(method, params, timeout=timeout)
+        except BridgeError as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, box
+
+
+def test_request_response_round_trip(bridge: BrowserBridge):
+    with _connect_extension(bridge) as ws:
+        assert bridge.is_connected
+        assert bridge.client_info["extension_version"] == "9.9.9"
+
+        thread, box = _request_in_thread(bridge, "dom.query", {"selector": "a"})
+        req = json.loads(ws.recv(timeout=3))
+        assert req["type"] == "request" and req["method"] == "dom.query" and req["params"] == {"selector": "a"}
+        ws.send(json.dumps({"type": "response", "id": req["id"], "ok": True, "result": {"total": 2}}))
+        thread.join(3)
+        assert box == {"result": {"total": 2}}
+
+        thread, box = _request_in_thread(bridge, "dom.inspect", {"selector": "#nope"})
+        req = json.loads(ws.recv(timeout=3))
+        ws.send(json.dumps({"type": "response", "id": req["id"], "ok": False, "error": "No element matches #nope"}))
+        thread.join(3)
+        assert "No element matches #nope" in str(box["error"])
+
+
+def test_ping_and_element_picked_event(bridge: BrowserBridge):
+    with _connect_extension(bridge) as ws:
+        ws.send(json.dumps({"type": "ping", "t": 42}))
+        assert json.loads(ws.recv(timeout=3)) == {"type": "pong", "t": 42}
+
+        picked = {"tab": {"id": 7, "title": "Example", "url": "https://example.com/"}, "element": {"tag": "a"}}
+        ws.send(json.dumps({"type": "event", "event": "element_picked", "data": picked}))
+        event = _wait_for_event(bridge, "element_picked")
+        assert event.data == picked
+        assert bridge.last_picked == picked
+
+
+def test_garbage_frames_are_ignored(bridge: BrowserBridge):
+    with _connect_extension(bridge) as ws:
+        ws.send("not json")
+        ws.send(b"\x00binary")
+        ws.send(json.dumps([1, 2, 3]))
+        ws.send(json.dumps({"type": "response", "id": "unknown", "ok": True}))
+        ws.send(json.dumps({"type": "ping", "t": 1}))
+        assert json.loads(ws.recv(timeout=3))["type"] == "pong"
+
+
+def test_rejects_foreign_origins_once_per_origin(bridge: BrowserBridge):
+    for _ in range(2):
+        with pytest.raises(InvalidStatus) as info:
+            connect(bridge.url, origin="https://evil.example", open_timeout=3)
+        assert info.value.response.status_code == 403
+    with pytest.raises(InvalidStatus):
+        connect(bridge.url, open_timeout=3)  # non-browser client without Origin
+
+    kinds = [(e.kind, e.data.get("origin")) for e in bridge.poll_events()]
+    assert kinds == [("origin_rejected", "https://evil.example"), ("origin_rejected", "(none)")]
+    assert not bridge.is_connected
+
+
+def test_second_profile_is_refused_while_first_is_connected(bridge: BrowserBridge):
+    with _connect_extension(bridge), connect(bridge.url, origin=ORIGIN, open_timeout=3) as second:
+        with pytest.raises(ConnectionClosed) as info:
+            second.recv(timeout=3)
+        assert info.value.rcvd.code == CLOSE_BUSY
+        assert _wait_for_event(bridge, "busy_rejected")
+        assert bridge.is_connected  # the first connection is untouched
+
+
+def test_protocol_mismatch_is_refused(bridge: BrowserBridge):
+    with connect(bridge.url, origin=ORIGIN, open_timeout=3) as ws:
+        ws.recv(timeout=3)  # welcome
+        ws.send(json.dumps({"type": "hello", "protocol": "win-gemini-bridge/v0"}))
+        with pytest.raises(ConnectionClosed) as info:
+            ws.recv(timeout=3)
+        assert info.value.rcvd.code == CLOSE_PROTOCOL_MISMATCH
+    assert _wait_for_event(bridge, "protocol_mismatch").data["protocol"] == "win-gemini-bridge/v0"
+    assert not bridge.is_connected
+
+
+def test_requests_fail_fast_without_or_after_losing_the_extension(bridge: BrowserBridge):
+    with pytest.raises(BridgeNotConnected, match="not connected"):
+        bridge.request("tabs.list")
+
+    with _connect_extension(bridge) as ws:
+        thread, box = _request_in_thread(bridge, "dom.pick", {}, timeout=30)
+        ws.recv(timeout=3)  # the request arrives, but the extension goes away instead of answering
+        started = time.monotonic()
+        ws.close()
+        thread.join(5)
+    assert time.monotonic() - started < 5
+    assert "disconnected" in str(box["error"])
+    assert _wait_for_event(bridge, "disconnected")
+
+    # Reconnecting works and serves requests again.
+    with _connect_extension(bridge) as ws2:
+        thread, box = _request_in_thread(bridge, "tabs.list", {})
+        req = json.loads(ws2.recv(timeout=3))
+        ws2.send(json.dumps({"type": "response", "id": req["id"], "ok": True, "result": {"tabs": []}}))
+        thread.join(3)
+        assert box == {"result": {"tabs": []}}
+
+
+def test_request_times_out(bridge: BrowserBridge):
+    with _connect_extension(bridge) as ws:
+        with pytest.raises(BridgeError, match="Timed out"):
+            bridge.request("dom.query", {}, timeout=0.2)
+        ws.recv(timeout=3)  # the unanswered request was delivered
+
+
+def test_stop_closes_connection_promptly_and_frees_port():
+    bridge = BrowserBridge(port=0, allowed_origins={ORIGIN})
+    bridge.start()
+    port = bridge.port
+    with _connect_extension(bridge) as ws:
+        started = time.monotonic()
+        bridge.stop()
+        assert time.monotonic() - started < 5
+        with pytest.raises(ConnectionClosed):
+            ws.recv(timeout=3)
+    bridge.stop()  # idempotent
+
+    again = BrowserBridge(port=port, allowed_origins={ORIGIN})
+    again.start()
+    again.stop()
+
+
+def test_port_in_use_raises_oserror(bridge: BrowserBridge):
+    other = BrowserBridge(port=bridge.port, allowed_origins={ORIGIN})
+    with pytest.raises(OSError):
+        other.start()
+    assert not other.is_running

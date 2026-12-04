@@ -101,7 +101,7 @@ def test_cli_manual_paste_end_to_end(tmp_path: Path, monkeypatch):
     inputs = iter(["m", pasted_payload, "END", "q"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
 
-    rc = cli.main(["--cwd", str(repo_dir), "--manual", "--no-clipboard-init"])
+    rc = cli.main(["--cwd", str(repo_dir), "--manual", "--no-clipboard-init", "--no-bridge"])
     assert rc == 0
     assert len(published) == 1
     assert "win-gemini-ok" in published[0]

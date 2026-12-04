@@ -1,0 +1,25 @@
+// Constants shared by the service worker and the popup.
+// BRIDGE_PROTOCOL and DEFAULT_PORT must match src/win_gemini_cli/bridge.py (checked by the Python tests).
+
+export const BRIDGE_PROTOCOL = 'win-gemini-bridge/v1';
+export const DEFAULT_PORT = 17337;
+
+// WebSocket close codes the CLI uses for refusals that retrying immediately will not fix.
+export const CLOSE_BUSY = 4002;
+export const CLOSE_PROTOCOL_MISMATCH = 4003;
+
+// Messages between the popup / content script and the service worker.
+export const MSG = {
+  status: 'wg:status',            // SW -> popup broadcast
+  getStatus: 'wg:get-status',     // popup -> SW
+  startPick: 'wg:start-pick',     // popup -> SW
+  sendPicked: 'wg:send-picked',   // popup -> SW: resend the last pick to gemini-cli
+  reconnect: 'wg:reconnect',      // popup -> SW
+  setPort: 'wg:set-port',         // popup -> SW
+  picked: 'wg:picked',            // content script -> SW
+  pickCancelled: 'wg:pick-cancelled', // content script -> SW
+};
+
+export function errorMessage(err) {
+  return (err && err.message) || String(err);
+}

@@ -12,11 +12,18 @@ from pathlib import Path
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from . import __version__, clipboard
+from .bridge import (
+    DEFAULT_BRIDGE_PORT,
+    DEFAULT_EXTENSION_ID,
+    BrowserBridge,
+    extension_origin,
+)
 from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolSpec
 from .protocol import (
     PROTOCOL_VERSION,
@@ -28,6 +35,7 @@ from .protocol import (
 from .runner import RelayRunner
 from .safety import SafetyAssessment
 from .tools import get_all_tools
+from .tools.browser import format_picked_element_message
 
 if sys.platform == "win32":
     import msvcrt
@@ -63,7 +71,13 @@ def _flush_keyboard_buffer() -> None:
             msvcrt.getwch()
 
 
-def _print_banner(ctx: ExecutionContext, mode: ApprovalMode, tool_count: int, auto_watch: bool) -> None:
+def _print_banner(
+    ctx: ExecutionContext,
+    mode: ApprovalMode,
+    tool_count: int,
+    auto_watch: bool,
+    bridge: BrowserBridge | None,
+) -> None:
     body = Text()
     body.append("Win-Gemini Clipboard Relay ", style="bold bright_cyan")
     body.append(f"v{__version__}", style="dim")
@@ -76,6 +90,12 @@ def _print_banner(ctx: ExecutionContext, mode: ApprovalMode, tool_count: int, au
     body.append(f"{tool_count}", style="green")
     body.append("  |  Watch: ", style="bold")
     body.append("AUTO" if auto_watch else "MANUAL", style="bright_green" if auto_watch else "yellow")
+    body.append("\nChrome bridge: ", style="bold")
+    if bridge is not None:
+        body.append(bridge.url, style="bright_white")
+        body.append("  (waiting for the Win-Gemini Bridge extension)", style="dim")
+    else:
+        body.append("off", style="yellow")
     console.print(Panel(body, border_style="cyan", box=box.ROUNDED))
 
 
@@ -100,6 +120,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             r"[bold]\[b][/bold] copy bootstrap  "
             r"[bold]\[r][/bold] re-copy last  "
             r"[bold]\[i][/bold] copy screenshot  "
+            r"[bold]\[e][/bold] copy picked element  "
             r"[bold]\[a][/bold] approval mode  "
             r"[bold]\[c][/bold] change cwd  "
             r"[bold]\[s][/bold] tools/stats  "
@@ -115,11 +136,61 @@ def _print_shortcuts(auto_watch: bool) -> None:
             "[bold]b[/bold] bootstrap, "
             "[bold]r[/bold] re-copy, "
             "[bold]i[/bold] image, "
+            "[bold]e[/bold] picked element, "
             "[bold]a[/bold] mode, "
             "[bold]c[/bold] cwd, "
             "[bold]s[/bold] stats, "
             "[bold]q[/bold] quit"
         )
+
+
+def _print_picked_element(picked: dict) -> None:
+    tab = picked.get("tab") or {}
+    el = picked.get("element") or {}
+    body = Text()
+    body.append(f"<{el.get('tag', '?')}> ", style="bold cyan")
+    body.append(f"{el.get('selector', '')}\n", style="bright_white")
+    if el.get("text"):
+        snippet = el["text"] if len(el["text"]) <= 160 else el["text"][:160] + "…"
+        body.append(f"Text: {snippet}\n", style="white")
+    body.append(f"Page: {tab.get('title') or ''} ", style="dim")
+    body.append(f"{tab.get('url') or ''}\n", style="dim")
+    body.append(r"Press [e] to copy it for Neon.", style="bold green")
+    console.print(Panel(body, title="Element picked in Chrome", border_style="cyan", box=box.ROUNDED))
+
+
+def _print_bridge_events(bridge: BrowserBridge | None) -> None:
+    """Surface connection changes and picks queued by the browser bridge thread."""
+    if bridge is None:
+        return
+    for event in bridge.poll_events():
+        data = event.data
+        if event.kind == "connected":
+            console.print(
+                f"[green]✓ Chrome extension connected[/green] [dim](Win-Gemini Bridge v{escape(str(data.get('extension_version')))})[/dim]"
+            )
+        elif event.kind == "disconnected":
+            console.print("[yellow]Chrome extension disconnected.[/yellow]")
+        elif event.kind == "element_picked":
+            _print_picked_element(data)
+        elif event.kind == "origin_rejected":
+            origin = str(data.get("origin", "(none)"))
+            console.print(f"[red]Browser bridge refused a connection from origin {escape(origin)}.[/red]")
+            if origin.startswith("chrome-extension://"):
+                console.print(
+                    "[dim]If that is your Win-Gemini Bridge extension with a modified manifest key, restart with "
+                    f"--bridge-allow-origin {escape(origin)}[/dim]"
+                )
+        elif event.kind == "busy_rejected":
+            console.print(
+                "[yellow]Another Chrome profile tried to connect to the browser bridge; "
+                "only the first connected profile is served.[/yellow]"
+            )
+        elif event.kind == "protocol_mismatch":
+            console.print(
+                f"[red]Chrome extension speaks {escape(repr(data.get('protocol')))}, which this gemini-cli does not support. "
+                "Reload the extension from this repo's chrome-extension/ folder.[/red]"
+            )
 
 
 def _prompt_confirmation(
@@ -215,6 +286,8 @@ def _handle_inbound_text(
         spec = runner.tool_map.get(c.tool)
         if spec and spec.risk == RiskLevel.READ and runner.mode != ApprovalMode.ASK_ALL:
             console.print(f"  [green]▶ auto-run[/green] [bold]{c.tool}[/bold] {json.dumps(c.args, ensure_ascii=False)}")
+            if c.tool == "browser_pick":
+                console.print("    [cyan]Waiting for you to click an element in Chrome (Esc in the page cancels)…[/cyan]")
 
     outcomes = runner.execute_batch(parsed.tool_calls, confirm_fn=_prompt_confirmation, thought=parsed.thought)
 
@@ -303,6 +376,17 @@ def _handle_command_action(
             f"denied={runner.total_denied}, errors={runner.total_errors}, "
             f"trusted_tools={sorted(runner.session_trusted_tools) or 'none'}"
         )
+        bridge = runner.ctx.bridge
+        if bridge is None:
+            console.print("[bold]Chrome bridge:[/bold] off")
+        elif bridge.is_connected:
+            info = bridge.client_info or {}
+            console.print(
+                f"[bold]Chrome bridge:[/bold] {bridge.url} [green]connected[/green] "
+                f"(extension v{escape(str(info.get('extension_version')))})"
+            )
+        else:
+            console.print(f"[bold]Chrome bridge:[/bold] {bridge.url} [yellow]waiting for extension[/yellow]")
         console.print(f"[dim]Log file: {runner.log_path.as_posix()}[/dim]")
         return True
 
@@ -345,6 +429,19 @@ def _handle_command_action(
             f"[green]✓ Copied screenshot image ({img_path.name}) to clipboard! "
             r"Paste into Neon with Ctrl+V, then press \[r] to restore text result.[/green]"
         )
+        return True
+
+    if key == "e":
+        bridge = runner.ctx.bridge
+        picked = bridge.last_picked if bridge is not None else None
+        if not picked:
+            console.print(
+                "[yellow]No element picked yet. In Chrome, click the Win-Gemini Bridge icon → Pick an element "
+                "(or press Alt+Shift+P).[/yellow]"
+            )
+            return True
+        relay_state.publish_outbound(format_picked_element_message(picked))
+        console.print("[green]✓ Copied picked element details to clipboard — paste into Neon with Ctrl+V![/green]")
         return True
 
     if key == "p":
@@ -478,7 +575,40 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
         print(build_bootstrap_prompt(tools, ctx, task=args.task))
         return 0
 
-    _print_banner(ctx, mode, len(tools), auto_watch)
+    ctx.bridge = _start_bridge(args)
+    try:
+        return _run_relay_session(args, ctx, mode, tools, auto_watch)
+    finally:
+        # The bridge's connection threads are non-daemon: always stop it or the process cannot exit.
+        if ctx.bridge is not None:
+            ctx.bridge.stop()
+
+
+def _start_bridge(args: argparse.Namespace) -> BrowserBridge | None:
+    if args.no_bridge:
+        return None
+    origins = {extension_origin(DEFAULT_EXTENSION_ID), *args.bridge_allow_origin}
+    bridge = BrowserBridge(port=args.bridge_port, allowed_origins=origins)
+    try:
+        bridge.start()
+    except OSError as exc:
+        console.print(
+            f"[yellow]Chrome bridge off: cannot listen on 127.0.0.1:{args.bridge_port} "
+            f"({exc.strerror or exc}). Is another gemini-cli already running? "
+            "Use --bridge-port to pick another port (and set the same port in the extension popup).[/yellow]"
+        )
+        return None
+    return bridge
+
+
+def _run_relay_session(
+    args: argparse.Namespace,
+    ctx: ExecutionContext,
+    mode: ApprovalMode,
+    tools: list[ToolSpec],
+    auto_watch: bool,
+) -> int:
+    _print_banner(ctx, mode, len(tools), auto_watch, ctx.bridge)
 
     runner = RelayRunner(ctx=ctx, mode=mode)
     relay_state = clipboard.ClipboardRelayState()
@@ -511,6 +641,7 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
         console.print(r"[dim]Listening to Windows clipboard changes (Ctrl+C or \[q] to quit)...[/dim]")
         try:
             while True:
+                _print_bridge_events(ctx.bridge)
                 new_text = relay_state.poll_new_text()
                 if new_text is not None:
                     _handle_inbound_text(new_text, runner, relay_state, force=False)
@@ -528,7 +659,8 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
     else:
         try:
             while True:
-                cmd = input("relay [p/m/t/b/r/i/a/c/s/h/q]> ").strip().lower()
+                _print_bridge_events(ctx.bridge)
+                cmd = input("relay [p/m/t/b/r/i/e/a/c/s/h/q]> ").strip().lower()
                 if not cmd:
                     continue
                 if not _handle_command_action(cmd[0], runner, relay_state, auto_watch=False):
@@ -558,6 +690,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-clipboard-init",
         action="store_true",
         help="Do not automatically overwrite the clipboard with the bootstrap prompt on startup.",
+    )
+    parser.add_argument(
+        "--bridge-port",
+        type=int,
+        default=int(os.environ.get("WIN_GEMINI_BRIDGE_PORT") or DEFAULT_BRIDGE_PORT),
+        help=f"Localhost port for the Chrome extension bridge (default {DEFAULT_BRIDGE_PORT}, env WIN_GEMINI_BRIDGE_PORT).",
+    )
+    parser.add_argument("--no-bridge", action="store_true", help="Do not start the Chrome extension bridge.")
+    parser.add_argument(
+        "--bridge-allow-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="Extra WebSocket origin allowed to connect, e.g. chrome-extension://<id> for a re-keyed extension.",
     )
     parser.add_argument("--print-tools", action="store_true", help="Print available Windows tools and exit.")
     parser.add_argument("--print-prompt", action="store_true", help="Print the Turn-0 bootstrap prompt and exit.")
