@@ -16,6 +16,8 @@ from win_gemini_cli.bridge import (
     CLOSE_PROTOCOL_MISMATCH,
     DEFAULT_BRIDGE_PORT,
     DEFAULT_EXTENSION_ID,
+    EXTENSION_HEADER,
+    PROBE_PATH,
     BridgeError,
     BridgeNotConnected,
 )
@@ -256,6 +258,8 @@ def test_js_constants_match_python():
     assert f"BRIDGE_PROTOCOL = '{BRIDGE_PROTOCOL}'" in shared
     assert f"DEFAULT_PORT = {DEFAULT_BRIDGE_PORT}" in shared
     assert f"CLOSE_BUSY = {CLOSE_BUSY}" in shared
+    assert f"PROBE_PATH = '{PROBE_PATH}'" in shared
+    assert f"EXTENSION_HEADER = '{EXTENSION_HEADER}'" in shared
     assert f"CLOSE_PROTOCOL_MISMATCH = {CLOSE_PROTOCOL_MISMATCH}" in shared
     inspector = (EXT_DIR / "src" / "inspector.js").read_text(encoding="utf-8")
     for name, value in re.findall(r"(\w+): '(wg:[\w-]+)'", shared):

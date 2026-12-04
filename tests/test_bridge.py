@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 
 import pytest
@@ -15,6 +17,8 @@ from win_gemini_cli.bridge import (
     BRIDGE_PROTOCOL,
     CLOSE_BUSY,
     CLOSE_PROTOCOL_MISMATCH,
+    EXTENSION_HEADER,
+    PROBE_PATH,
     BridgeError,
     BridgeNotConnected,
     BrowserBridge,
@@ -107,6 +111,42 @@ def test_garbage_frames_are_ignored(bridge: BrowserBridge):
         ws.send(json.dumps({"type": "response", "id": "unknown", "ok": True}))
         ws.send(json.dumps({"type": "ping", "t": 1}))
         assert json.loads(ws.recv(timeout=3))["type"] == "pong"
+
+
+def _http_get(bridge: BrowserBridge, path: str, headers: dict[str, str]) -> tuple[int, str]:
+    req = urllib.request.Request(f"http://127.0.0.1:{bridge.port}{path}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode()
+
+
+def test_http_probe_answers_extension_only_and_is_not_a_connection(bridge: BrowserBridge):
+    # Chrome sends no Origin on an extension's fetch(); the extension names itself in a header instead.
+    named = {EXTENSION_HEADER: ORIGIN}
+    assert _http_get(bridge, PROBE_PATH, named) == (200, f"{BRIDGE_PROTOCOL}\n")
+    assert _http_get(bridge, f"{PROBE_PATH}?t=1", named)[0] == 200
+    assert _http_get(bridge, PROBE_PATH, {"Origin": ORIGIN})[0] == 200
+    assert _http_get(bridge, PROBE_PATH, {EXTENSION_HEADER: "chrome-extension://other"})[0] == 403
+    assert _http_get(bridge, PROBE_PATH, {"Origin": "https://evil.example", EXTENSION_HEADER: ORIGIN})[0] == 403
+    assert _http_get(bridge, PROBE_PATH, {})[0] == 403
+    assert not bridge.is_connected
+    rejected = {e.data["origin"] for e in bridge.poll_events() if e.kind == "origin_rejected"}
+    assert rejected == {"chrome-extension://other", "https://evil.example", "(none)"}
+
+    with _connect_extension(bridge) as ws:
+        assert _http_get(bridge, PROBE_PATH, named)[0] == 200  # probing never bumps the live connection
+        ws.send(json.dumps({"type": "ping", "t": 1}))
+        assert json.loads(ws.recv(timeout=3))["type"] == "pong"
+        assert bridge.is_connected
+
+
+def test_extension_header_never_grants_a_websocket(bridge: BrowserBridge):
+    with pytest.raises(InvalidStatus) as info:
+        connect(bridge.url, additional_headers={EXTENSION_HEADER: ORIGIN}, open_timeout=3)
+    assert info.value.response.status_code == 403
+    assert not bridge.is_connected
 
 
 def test_rejects_foreign_origins_once_per_origin(bridge: BrowserBridge):

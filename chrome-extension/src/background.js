@@ -5,7 +5,9 @@ import {
   CLOSE_BUSY,
   CLOSE_PROTOCOL_MISMATCH,
   DEFAULT_PORT,
+  EXTENSION_HEADER,
   MSG,
+  PROBE_PATH,
   errorMessage,
 } from './shared.js';
 
@@ -43,11 +45,46 @@ function connect() {
   return link.opening;
 }
 
+// Ask over plain HTTP whether gemini-cli is listening. Chrome records every refused WebSocket as an
+// error on chrome://extensions, but a refused fetch is silent, so only open the socket once this passes.
+// Returns null when it is safe to connect, otherwise the reason to show.
+async function probe(port) {
+  const origin = `chrome-extension://${chrome.runtime.id}`;
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${port}${PROBE_PATH}`, {
+      cache: 'no-store',
+      headers: { [EXTENSION_HEADER]: origin },
+      signal: AbortSignal.timeout(3000),
+    });
+  } catch {
+    return `gemini-cli is not running on port ${port}. Start it in a terminal; this reconnects automatically.`;
+  }
+  const body = (await response.text().catch(() => '')).trim();
+  if (response.status === 403) {
+    return `gemini-cli on port ${port} refused this extension (${origin}). Start it with --bridge-allow-origin ${origin}.`;
+  }
+  if (!response.ok || !body.startsWith('win-gemini-bridge/')) {
+    return `Port ${port} is used by another program (HTTP ${response.status}). Use a free port for both gemini-cli --bridge-port and this extension.`;
+  }
+  if (body !== BRIDGE_PROTOCOL) {
+    return `gemini-cli speaks ${body}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`;
+  }
+  return null;
+}
+
 async function openSocket() {
   clearTimeout(link.retryTimer);
   const port = await getPort();
   if (link.socket) return;
   link.port = port;
+  const problem = await probe(port);
+  if (link.socket) return;
+  if (problem) {
+    setState('disconnected', problem);
+    scheduleRetry();
+    return;
+  }
   let socket;
   try {
     socket = new WebSocket(`ws://127.0.0.1:${port}/`);

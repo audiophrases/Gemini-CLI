@@ -3,6 +3,11 @@
 
 export const BRIDGE_PROTOCOL = 'win-gemini-bridge/v1';
 export const DEFAULT_PORT = 17337;
+// Plain-HTTP health check answered with BRIDGE_PROTOCOL; probing first keeps refused WebSocket
+// attempts (which Chrome lists as extension errors) out of chrome://extensions.
+export const PROBE_PATH = '/probe';
+// Chrome sends no Origin header on an extension's fetch(), so the probe names the extension here.
+export const EXTENSION_HEADER = 'X-Win-Gemini-Extension';
 
 // WebSocket close codes the CLI uses for refusals that retrying immediately will not fix.
 export const CLOSE_BUSY = 4002;

@@ -4,6 +4,10 @@ The CLI listens on ``ws://127.0.0.1:<port>``; the extension's service worker con
 Only the pinned extension origin may connect (browsers always send ``Origin`` on WebSocket
 handshakes and pages cannot forge it), and only one browser session is served at a time.
 
+Before opening the WebSocket the extension sends a plain ``GET /probe``, answered with the protocol name:
+Chrome logs every refused WebSocket as an extension error, while a refused fetch is silent. Chrome sends
+no Origin on extension fetches, so the probe accepts the origin from the ``X-Win-Gemini-Extension`` header.
+
 Wire format: one JSON object per text frame.
 
 Server -> extension
@@ -39,6 +43,8 @@ BRIDGE_PROTOCOL = "win-gemini-bridge/v1"
 DEFAULT_BRIDGE_PORT = 17337
 # Pinned by the public "key" in chrome-extension/manifest.json (see tests/test_browser_tools.py).
 DEFAULT_EXTENSION_ID = "jfhjphlnkfcilhmaibgmbecopnpndnij"
+PROBE_PATH = "/probe"
+EXTENSION_HEADER = "X-Win-Gemini-Extension"  # how the extension identifies itself on /probe
 
 CLOSE_BUSY = 4002
 CLOSE_PROTOCOL_MISMATCH = 4003
@@ -152,7 +158,7 @@ class BrowserBridge:
         self._server = serve(
             self._handle_connection,
             sock=sock,
-            process_request=self._check_origin,
+            process_request=self._process_request,
             max_size=MAX_MESSAGE_BYTES,
             server_header=f"{self.server_name}/{__version__}",
             logger=_logger,
@@ -217,9 +223,17 @@ class BrowserBridge:
 
     # ------------------------------------------------------------------ server internals
 
-    def _check_origin(self, connection: ServerConnection, request: Request) -> Response | None:
+    def _process_request(self, connection: ServerConnection, request: Request) -> Response | None:
         origin = request.headers.get("Origin")
+        is_probe = request.path.split("?", 1)[0] == PROBE_PATH
+        if is_probe and origin is None:
+            # Chrome omits Origin on an extension's fetch(), so the extension names itself. Pages cannot
+            # send custom headers cross-origin without a CORS preflight (never approved here), and the
+            # probe only reveals the protocol name. WebSocket handshakes still require a real Origin.
+            origin = request.headers.get(EXTENSION_HEADER)
         if origin in self.allowed_origins:
+            if is_probe:
+                return connection.respond(HTTPStatus.OK, f"{BRIDGE_PROTOCOL}\n")
             return None
         shown = origin or "(none)"
         with self._lock:
