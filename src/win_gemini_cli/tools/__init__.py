@@ -1,0 +1,26 @@
+"""Tool registry combining all Windows OS agentic tools."""
+
+from __future__ import annotations
+
+from ..models import ToolSpec
+from .desktop import DESKTOP_TOOLS
+from .filesystem import FILESYSTEM_TOOLS
+from .shell import SHELL_TOOLS
+from .system import SYSTEM_TOOLS
+from .web import WEB_TOOLS
+
+
+def get_all_tools() -> list[ToolSpec]:
+    """Return all registered tools in deterministic catalog order."""
+    return [
+        *FILESYSTEM_TOOLS,
+        *SHELL_TOOLS,
+        *SYSTEM_TOOLS,
+        *DESKTOP_TOOLS,
+        *WEB_TOOLS,
+    ]
+
+
+def get_tool_map() -> dict[str, ToolSpec]:
+    """Return mapping of tool name -> ToolSpec."""
+    return {spec.name: spec for spec in get_all_tools()}

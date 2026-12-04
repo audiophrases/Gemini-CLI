@@ -1,2 +1,3 @@
-def hello() -> str:
-    return "Hello from win-gemini-cli!"
+"""Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon."""
+
+__version__ = "0.1.0"

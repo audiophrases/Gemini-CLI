@@ -1,0 +1,113 @@
+"""Tests for relay prompt generation, JSON extraction/repair, and tool result formatting."""
+
+from pathlib import Path
+
+from win_gemini_cli.models import ExecutionContext, ToolCall, ToolCallOutcome
+from win_gemini_cli.protocol import (
+    PROTOCOL_VERSION,
+    build_bootstrap_prompt,
+    format_parse_error,
+    format_tool_results,
+    parse_relay_message,
+)
+from win_gemini_cli.tools import get_all_tools
+
+
+def _ctx(tmp_path: Path) -> ExecutionContext:
+    return ExecutionContext(
+        cwd=tmp_path,
+        captures_dir=tmp_path / ".relay_captures",
+        session_dir=tmp_path / ".relay_logs",
+    )
+
+
+def test_parse_fenced_json_inside_prose():
+    reply = """Sure, let me inspect that folder first.
+
+```json
+{
+  "protocol": "win-gemini-relay/v1",
+  "thought": "Listing workspace files",
+  "tool_calls": [
+    {"id": "c1", "tool": "fs_list", "args": {"path": "C:/Users/Admin"}}
+  ]
+}
+```
+
+Waiting for results."""
+    parsed = parse_relay_message(reply)
+    assert parsed.kind == "tool_calls"
+    assert parsed.thought == "Listing workspace files"
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0].id == "c1"
+    assert parsed.tool_calls[0].tool == "fs_list"
+    assert parsed.tool_calls[0].args == {"path": "C:/Users/Admin"}
+
+
+def test_parse_raw_json_copy_code_and_aliases():
+    raw = '{"tool_calls": [{"name": "win_system_info"}, {"name": "fs_read", "arguments": {"path": "README.md"}}]}'
+    parsed = parse_relay_message(raw)
+    assert parsed.kind == "tool_calls"
+    assert len(parsed.tool_calls) == 2
+    assert parsed.tool_calls[0].id == "call_1"
+    assert parsed.tool_calls[0].tool == "win_system_info"
+    assert parsed.tool_calls[0].args == {}
+    assert parsed.tool_calls[1].id == "call_2"
+    assert parsed.tool_calls[1].args == {"path": "README.md"}
+
+
+def test_parse_repairs_unescaped_windows_backslashes_and_trailing_commas():
+    raw = """```json
+{
+  "protocol": "win-gemini-relay/v1",
+  "tool_calls": [
+    {"id": "c1", "tool": "fs_list", "args": {"path": "C:\\Users\\Admin\\Desktop",},},
+  ],
+}
+```"""
+    # Force single-backslash case like C:\Users\Admin\Desktop
+    raw = raw.replace("\\\\", "\\")
+    parsed = parse_relay_message(raw)
+    assert parsed.kind == "tool_calls"
+    assert parsed.tool_calls[0].args["path"] == r"C:\Users\Admin\Desktop"
+    assert parsed.warnings
+
+
+def test_parse_final_answer_and_plain_text_ignored():
+    fin = parse_relay_message('{"protocol": "win-gemini-relay/v1", "final_answer": "All done!"}')
+    assert fin.kind == "final_answer"
+    assert fin.final_answer == "All done!"
+
+    plain = parse_relay_message("Here is a random sentence copied from a webpage.")
+    assert plain.kind == "ignored"
+
+
+def test_parse_error_for_broken_relay_json():
+    broken = '```json\n{"protocol": "win-gemini-relay/v1", "tool_calls": [ broken }\n```'
+    parsed = parse_relay_message(broken)
+    assert parsed.kind == "parse_error"
+    assert parsed.error is not None
+
+
+def test_outbound_messages_are_never_retriggered(tmp_path: Path):
+    ctx = _ctx(tmp_path)
+    bootstrap = build_bootstrap_prompt(get_all_tools(), ctx, task="Check disk space")
+    assert "Check disk space" in bootstrap
+    assert parse_relay_message(bootstrap).kind == "ignored"
+
+    outcomes = [
+        ToolCallOutcome(
+            call=ToolCall(id="c1", tool="fs_list", args={}),
+            status="ok",
+            duration_ms=12,
+            output="DIR foo\nFILE bar.txt",
+            artifacts=[str(tmp_path / "screen.png")],
+        )
+    ]
+    res_block = format_tool_results(outcomes, ctx)
+    assert PROTOCOL_VERSION in res_block
+    assert "Saved Artifacts" in res_block
+    assert parse_relay_message(res_block).kind == "ignored"
+
+    err_block = format_parse_error("bad json")
+    assert parse_relay_message(err_block).kind == "ignored"
