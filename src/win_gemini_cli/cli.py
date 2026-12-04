@@ -94,17 +94,17 @@ def _print_shortcuts(auto_watch: bool) -> None:
     if auto_watch:
         console.print(
             "[dim]Shortcuts:[/dim] "
-            "[bold][t][/bold] new task  "
-            "[bold][p][/bold] process clipboard now  "
-            "[bold][m][/bold] paste manually  "
-            "[bold][b][/bold] copy bootstrap  "
-            "[bold][r][/bold] re-copy last  "
-            "[bold][i][/bold] copy screenshot  "
-            "[bold][a][/bold] approval mode  "
-            "[bold][c][/bold] change cwd  "
-            "[bold][s][/bold] tools/stats  "
-            "[bold][h][/bold] help  "
-            "[bold][q][/bold] quit"
+            r"[bold]\[t][/bold] new task  "
+            r"[bold]\[p][/bold] process clipboard now  "
+            r"[bold]\[m][/bold] paste manually  "
+            r"[bold]\[b][/bold] copy bootstrap  "
+            r"[bold]\[r][/bold] re-copy last  "
+            r"[bold]\[i][/bold] copy screenshot  "
+            r"[bold]\[a][/bold] approval mode  "
+            r"[bold]\[c][/bold] change cwd  "
+            r"[bold]\[s][/bold] tools/stats  "
+            r"[bold]\[h][/bold] help  "
+            r"[bold]\[q][/bold] quit"
         )
     else:
         console.print(
@@ -237,7 +237,7 @@ def _handle_inbound_text(
     try:
         relay_state.publish_outbound(result_block)
         console.print(
-            f"[bold green]✓ Copied [WINDOWS TOOL RESULT] ({len(result_block)} chars) to clipboard — "
+            rf"[bold green]✓ Copied \[WINDOWS TOOL RESULT] ({len(result_block)} chars) to clipboard — "
             "switch to Chrome (Neon) and press Ctrl+V![/bold green]"
         )
     except clipboard.ClipboardError as exc:
@@ -246,8 +246,8 @@ def _handle_inbound_text(
 
     if any(out.artifacts for out in outcomes):
         console.print(
-            "[cyan]Screenshot saved! Press [bold][i][/bold] to copy the PNG image to clipboard for Neon, "
-            "then [bold][r][/bold] to put the text tool result back on clipboard.[/cyan]"
+            r"[cyan]Screenshot saved! Press [bold]\[i][/bold] to copy the PNG image to clipboard for Neon, "
+            r"then [bold]\[r][/bold] to put the text tool result back on clipboard.[/cyan]"
         )
 
 
@@ -343,7 +343,7 @@ def _handle_command_action(
         relay_state.sync_sequence()
         console.print(
             f"[green]✓ Copied screenshot image ({img_path.name}) to clipboard! "
-            "Paste into Neon with Ctrl+V, then press [r] to restore text result.[/green]"
+            r"Paste into Neon with Ctrl+V, then press \[r] to restore text result.[/green]"
         )
         return True
 
@@ -508,7 +508,7 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
 
     _print_shortcuts(auto_watch)
     if auto_watch:
-        console.print("[dim]Listening to Windows clipboard changes (Ctrl+C or [q] to quit)...[/dim]")
+        console.print(r"[dim]Listening to Windows clipboard changes (Ctrl+C or \[q] to quit)...[/dim]")
         try:
             while True:
                 new_text = relay_state.poll_new_text()

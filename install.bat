@@ -145,6 +145,7 @@ if "%USE_EDITABLE%"=="1" set "TOOL_FLAGS=%TOOL_FLAGS% --editable"
 "%UV_EXE%" tool install %TOOL_FLAGS% "%PROJ_DIR%"
 if errorlevel 1 (
     echo ERROR: Global tool install failed.
+    echo If gemini-cli is currently running in another terminal, press [q] to close it and retry.
     goto fail
 )
 "%UV_EXE%" tool update-shell >nul 2>nul
