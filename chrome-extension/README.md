@@ -32,6 +32,7 @@ Connects your Chrome to the local `gemini-cli` relay over a localhost WebSocket:
 | **[g]** | Turn the Gemini autopilot off or on. When off, everything goes through the clipboard as before. |
 | **[s]** | Tools, stats, and the autopilot's state, including the Gemini tabs it can see. |
 | **[r]** | Copy the last outbound message to the clipboard, for pasting it yourself. |
+| **[i]** | Copy a prepared image or screenshot. When a batch has several, choose the image by number. |
 
 If the extension isn't connected, or a message can't be typed into Gemini (the tab was closed, it now shows another chat, or the prompt box already holds unsent text), that message goes to the clipboard instead and the terminal says why. Nothing you typed yourself in Gemini's prompt box is ever overwritten.
 
@@ -40,6 +41,19 @@ If the extension isn't connected, or a message can't be typed into Gemini (the t
 1. Click **Pick an element** in the popup (or press **Alt+Shift+P**), hover, then click. **↑ / ↓** move to the parent or child, **Enter** confirms and **Esc** cancels.
 2. The terminal shows the element. Press **[e]**: Chrome switches to Gemini with the element in the prompt box. Add your question and send.
 3. To let Neon ask instead, have it call `browser_pick`. The picker opens in the active tab and follows you when you switch tabs. Clicking an element sends the details straight back as the tool result.
+
+### Reading quiz packs and source material
+
+| What Neon needs | Tool to use |
+| --- | --- |
+| Files inside a ZIP | `zip_list` lists member names and sizes. Use `glob` and `offset` to narrow or page the list. |
+| Text or JSON | `fs_read` reads a file or a named ZIP `member`. For minified JSON, use `offset` and `limit` to read character ranges. `fs_search` can search a specific large quiz file. |
+| Exam or slide text | `document_read` returns the selected PDF page or PowerPoint slide and the total page or slide count. Page numbers start at 1. |
+| A photo, diagram, or scanned worksheet | `image_view` prepares a JPEG preview up to 2048 pixels on its longest edge. Give it an image path, a PDF path and page, or an archive path and image member. PowerPoint pictures are typically under `ppt/media/`. |
+
+With the default approvals, the terminal shows the requested path and page or member before sharing an image. Bridge 0.3 attaches approved previews to the same Gemini message as the tool result. Automatic image batches can contain up to 5 MiB of previews. Individual ZIP members can be read up to 32 MiB uncompressed.
+
+If automatic delivery fails, check the last Gemini turn and the current draft. Paste any missing result text, press **[i]** in the terminal for each missing image, and paste it into that same draft before sending. **[r]** copies the result text again.
 
 While the picker is open, clicks on the page are swallowed, so picking a button doesn't press it. If you click to focus the Chrome window after coming back from the terminal, that click doesn't count as a pick.
 
@@ -84,7 +98,7 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 
 - The autopilot drives Gemini's web page the way you would, so a redesign of gemini.google.com can break it until the selectors in `src/neon.js` are updated. When that happens, messages fall back to the clipboard, and **[s]** lists the Gemini tabs with what the extension could find in each.
 - Chrome pauses animation frames in hidden tabs (a minimized window, or one fully covered by the terminal), and Gemini only finishes updating its page on them. `src/neon-page.js` runs those callbacks on a timer while the tab is hidden, so the autopilot keeps working there, a little slower. It's loaded when a Gemini tab opens, so reload Gemini tabs that were open before the extension was installed or updated. Sending also brings the relay chat to the front of its window, without taking focus away from the terminal.
-- Screenshots still need a manual step: press **[i]** to copy one and paste it into Gemini.
+- A screenshot stays local until you paste it with **[i]** or approve an `image_view` request for it.
 - Chrome blocks extensions on `chrome://` pages, the Chrome Web Store and other extensions' pages. The tools say so in their error.
 - Only the top frame is inspected. Iframe contents and closed shadow roots are out of reach. Picks inside open shadow roots are supported, with a selector relative to the shadow root plus the host chain.
 - A selector is unique when it's generated; dynamic pages can invalidate it later.
@@ -99,6 +113,8 @@ The protocol uses one JSON object per text frame. `src/win_gemini_cli/bridge.py`
 - **Extension → CLI:** `hello` (with `features`), then `response {id, ok, result|error}`, `event element_picked {tab, element}`, `event neon_reply {tab, chat_path, text, code_blocks, …}`, and a `ping` every 20 s, which keeps the MV3 service worker alive.
 
 New abilities are announced in `hello.features` rather than by bumping the protocol: an older extension answers unknown methods with an error (so `gemini-cli` falls back to the clipboard), and an older `gemini-cli` ignores events it doesn't know.
+
+The `neon_images` feature lets `neon.send` carry JPEG previews separately from its text. On success the tab returns the number of images in the submission.
 
 The tests in `tests/test_browser_tools.py` check that the shared constants in `src/shared.js` (and those repeated in `src/neon.js`) match the Python side and that the manifest key still derives the trusted ID.
 

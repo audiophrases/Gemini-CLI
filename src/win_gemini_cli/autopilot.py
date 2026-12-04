@@ -9,15 +9,19 @@ whenever the extension or a Gemini tab is missing.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .bridge import BridgeError, BrowserBridge
 
 NEON_FEATURE = "neon"
+IMAGE_FEATURE = "neon_images"
+MAX_IMAGE_BATCH_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_AUTO_TURNS = 30
 SEND_TIMEOUT_SEC = 120.0
 DUPLICATE_WINDOW_SEC = 120.0
@@ -93,6 +97,7 @@ class GeminiAutopilot:
         new_chat: bool = False,
         submit: bool = True,
         timeout: float = SEND_TIMEOUT_SEC,
+        images: tuple[Path, ...] = (),
     ) -> SendReceipt:
         """Type ``text`` into the relay chat (or a new chat) and press send, unless ``submit`` is False.
 
@@ -101,6 +106,22 @@ class GeminiAutopilot:
         if self.bridge is None:
             raise BridgeError("The Chrome bridge is off.")
         params: dict[str, Any] = {"text": text, "submit": submit, "timeout_ms": int(timeout * 1000)}
+        if images:
+            if not self.bridge.supports(IMAGE_FEATURE):
+                raise BridgeError("Reload the updated Win-Gemini Bridge extension to send image previews.")
+            attachments = []
+            remaining = MAX_IMAGE_BATCH_BYTES
+            for path in images:
+                try:
+                    with path.open("rb") as stream:
+                        data = stream.read(remaining + 1)
+                except OSError as exc:
+                    raise BridgeError(f"Cannot open preview {path.name}: {exc}") from exc
+                if len(data) > remaining:
+                    raise BridgeError("These previews exceed the 5 MiB limit for one automatic image message.")
+                remaining -= len(data)
+                attachments.append({"name": path.name, "data": base64.b64encode(data).decode("ascii")})
+            params["images"] = attachments
         if new_chat:
             params["new_chat"] = True
         elif self.tab_id is not None:
@@ -109,13 +130,16 @@ class GeminiAutopilot:
                 params["chat_path"] = self.chat_path
         # The extension waits for Gemini to finish any answer in progress before typing, within `timeout`.
         result = self.bridge.request("neon.send", params, timeout=timeout + 45)
-        result = result if isinstance(result, dict) else {}
+        if not isinstance(result, dict) or result.get("submitted") is not submit:
+            raise BridgeError("The Gemini tab did not confirm the requested draft or submission.")
+        if images and result.get("image_count") != len(images):
+            raise BridgeError("The Gemini tab did not confirm the requested image previews.")
         tab = result.get("tab") if isinstance(result.get("tab"), dict) else {}
         receipt = SendReceipt(
             tab_id=tab.get("id") if isinstance(tab.get("id"), int) else None,
             title=str(tab.get("title") or ""),
             chat_path=str(result.get("chat_path") or ""),
-            submitted=bool(result.get("submitted", submit)),
+            submitted=result["submitted"],
         )
         if receipt.submitted and receipt.tab_id is not None:
             self.tab_id, self.tab_title, self.chat_path = receipt.tab_id, receipt.title, receipt.chat_path or None

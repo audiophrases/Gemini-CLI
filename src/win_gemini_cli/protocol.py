@@ -354,9 +354,10 @@ Because you are running in the Gemini web UI, you cannot touch Windows directly.
 ```
 2. **Path escaping rule (IMPORTANT):** Always use forward slashes (`C:/Users/Admin/...`) OR doubled backslashes (`C:\\\\Users\\\\Admin\\\\...`) inside JSON strings. Never use single backslashes inside JSON strings.
 3. **Batch read-only calls:** You may include up to 6 independent `[read]` tool calls in one `tool_calls` array to minimize copy/paste round-trips. Keep `[write]`, `[exec]`, and dependent steps small and well-ordered.
-4. **Honesty & Grounding:** Only report file contents, command outputs, PIDs, paths, or system state that actually appeared in `[WINDOWS TOOL RESULT]`. Never guess or fabricate tool output.
+4. **Honesty & Grounding:** Base claims about files and system state on tool results and visible image attachments. A filename or preview path alone gives no evidence about the pixels.
 5. **Finishing:** When the task is complete (or you need clarification from the user), reply in normal Markdown **without** a `tool_calls` JSON block.
 6. **Safety:** The user interactively reviews `[write]`, `[exec]`, and `[desktop]` tool calls before execution. Avoid destructive commands unless explicitly requested.
+7. **File contents:** Use `zip_list` to browse archives and `fs_read` for text or JSON (use character offsets for long lines). Use `document_read` for a PDF page or PowerPoint slide. Use `image_view` for actual pixels from a photo, scanned PDF page, or an embedded image named by a ZIP/PPTX member. Inspect the attached preview before describing what it shows. If it is missing, ask for the prepared preview to be pasted.
 
 ## Windows Environment
 - OS: {platform.platform()}
@@ -406,7 +407,7 @@ def format_tool_results(
         sections.append(
             "### Saved Artifacts\n"
             f"{artifact_lines}\n"
-            "(If you asked for a screenshot and need to inspect it visually, tell the user to paste the captured image into chat.)"
+            "(Use image_view to inspect a saved screenshot. For image_view results, inspect the accompanying images when visible.)"
         )
 
     sections.append(

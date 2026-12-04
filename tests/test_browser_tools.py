@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from win_gemini_cli import cli, clipboard
-from win_gemini_cli.autopilot import NEON_FEATURE, GeminiAutopilot
+from win_gemini_cli.autopilot import IMAGE_FEATURE, NEON_FEATURE, GeminiAutopilot
 from win_gemini_cli.bridge import (
     BRIDGE_PROTOCOL,
     CLOSE_BUSY,
@@ -284,4 +284,4 @@ def test_js_constants_match_python():
     # neon.js is a classic content script, so it repeats these instead of importing shared.js.
     assert f"MSG_REPLY = '{messages['neonReply']}'" in neon
     assert f"MSG_WAKE = '{messages['wake']}'" in neon
-    assert f"FEATURES = ['{NEON_FEATURE}']" in shared
+    assert f"FEATURES = ['{NEON_FEATURE}', '{IMAGE_FEATURE}']" in shared

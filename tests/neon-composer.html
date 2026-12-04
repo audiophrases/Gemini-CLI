@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Relay composer regression fixture</title>
+<form><div role="textbox" contenteditable="true"></div><button type="button" class="send-button">Send</button></form>
+<section></section>
+<output id="result">running</output>
+<script>
+  window.chrome.runtime = { id: 'fixture', getManifest: () => ({ version: 'test' }), sendMessage: async () => {} };
+</script>
+<script src="../chrome-extension/src/neon.js"></script>
+<script>
+(async () => {
+  const editor = document.querySelector('[role=textbox]');
+  const button = document.querySelector('button');
+  const form = document.querySelector('form');
+  const history = document.querySelector('section');
+  let submissions = 0, clicks = 0, enters = 0, files = [], mode = 'ignore-click';
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  editor.addEventListener('paste', (event) => {
+    event.preventDefault();
+    if (event.clipboardData.files.length) {
+      if (mode === 'reject-image') return;
+      for (const file of event.clipboardData.files) {
+        files.push(file);
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(file);
+        form.append(img);
+      }
+    } else editor.innerText = event.clipboardData.getData('text/plain');
+  });
+  function submit() {
+    submissions++;
+    const query = document.createElement('user-query');
+    query.innerText = editor.innerText;
+    history.append(query);
+    editor.innerText = '';
+    form.querySelectorAll('img').forEach((img) => img.remove());
+  }
+  button.onclick = () => {
+    clicks++;
+    if (mode === 'send') submit();
+    if (mode === 'delayed') {
+      editor.innerText = '';
+      setTimeout(() => {
+        const collapsed = document.createElement('user-query');
+        collapsed.innerText = 'Result…';
+        history.append(collapsed);
+        submissions++;
+      }, 3600);
+    }
+    if (mode === 'edit') editor.innerText = 'My changed draft';
+  };
+  editor.onkeydown = (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); enters++; submit(); }
+  };
+  const send = (args) => window.__winGeminiNeon.run('send', args);
+  const first = await send({ text: 'Tool result\nfrom Windows' });
+  assert(first.ok && clicks === 1 && enters === 1 && submissions === 1, 'ignored click recovery');
+  mode = 'send';
+  const canvas = document.createElement('canvas');
+  const data = canvas.toDataURL('image/jpeg').split(',')[1];
+  const images = [{ name: 'lesson.jpg', data }];
+  const visual = await send({ text: 'Read this image', images });
+  assert(visual.ok && visual.result.image_count === 1 && files[0]?.type === 'image/jpeg' &&
+    files[0].name === 'lesson.jpg' && submissions === 2 && enters === 1, 'image and text in one turn');
+  mode = 'reject-image';
+  const rejected = await send({ text: 'missing preview', images, timeout_ms: 1000 });
+  assert(!rejected.ok && clicks === 2 && !editor.innerText, 'ignored paste must not send text');
+  mode = 'edit';
+  const edited = await send({ text: 'original', timeout_ms: 4200 });
+  assert(!edited.ok && editor.innerText === 'My changed draft' && enters === 1, 'changed draft must survive');
+  const occupied = await send({ text: 'another result' });
+  assert(!occupied.ok && clicks === 3 && submissions === 2, 'existing draft must survive');
+  editor.innerText = '';
+  mode = 'delayed';
+  const delayed = await send({ text: 'Result long enough to collapse' });
+  assert(delayed.ok && clicks === 4 && submissions === 3 && enters === 1, 'delayed turn must be sent only once');
+  document.querySelector('output').textContent = 'passed';
+})().catch(err => { document.querySelector('output').textContent = err.message; });
+</script>

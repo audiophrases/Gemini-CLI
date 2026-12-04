@@ -1,0 +1,149 @@
+"""Page and slide text, and image previews suitable for the Gemini composer."""
+
+from __future__ import annotations
+
+import io
+import posixpath
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+from xml.etree import ElementTree as ET
+from zipfile import BadZipFile, ZipFile
+
+import pypdfium2 as pdfium
+from PIL import Image, ImageOps
+
+from ..models import ExecutionContext, RiskLevel, ToolExecutionOutput, ToolSpec
+from .archives import read_member, read_zip_member
+from .common import fail, get_int, get_str, resolve_windows_path
+
+PREVIEW_EDGE = 2048
+_IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")
+_SOURCE_ARGS = {"path": "file path", "member": "exact ZIP member name (optional)"}
+
+
+def _page_index(number: int, total: int) -> int:
+    if not 1 <= number <= total:
+        raise ValueError(f"Requested page/slide {number}; document has {total}.")
+    return number - 1
+
+
+def _slide_text(source: Path | io.BytesIO, number: int) -> tuple[str, int]:
+    # Slide filenames do not necessarily follow presentation order after slides are rearranged.
+    with ZipFile(source) as pptx:
+        deck = ET.fromstring(read_member(pptx, "ppt/presentation.xml"))
+        relationships = ET.fromstring(read_member(pptx, "ppt/_rels/presentation.xml.rels"))
+        targets = {
+            rel.get("Id"): rel.get("Target")
+            for rel in relationships
+            if rel.get("Type", "").endswith("/slide") and rel.get("TargetMode") != "External"
+        }
+        slides = deck.findall("./{*}sldIdLst/{*}sldId")
+        slide = slides[_page_index(number, len(slides))]
+        rel_id = next((v for k, v in slide.attrib.items() if k.endswith("}id")), None)
+        target = targets.get(rel_id)
+        if not target:
+            raise ValueError("Slide relationship is missing.")
+        name = posixpath.normpath(posixpath.join("ppt", target)).lstrip("/")
+        root = ET.fromstring(read_member(pptx, name))
+        lines = []
+        for paragraph in root.iterfind(".//{*}p"):
+            runs = []
+            for node in paragraph.iter():
+                tag = node.tag.rsplit("}", 1)[-1]
+                if tag == "t":
+                    runs.append(node.text or "")
+                elif tag == "br":
+                    runs.append("\n")
+            lines.append("".join(runs))
+        return "\n".join(filter(None, lines)), len(slides)
+
+
+def handle_document_read(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecutionOutput:
+    try:
+        path = resolve_windows_path(get_str(args, "path", required=True), ctx.cwd)
+        member = get_str(args, "member")
+        number = get_int(args, "page", 1)
+        name = member or path.name
+        suffix = Path(name).suffix.lower()
+        if suffix == ".pdf":
+            with pdfium.PdfDocument(read_zip_member(path, member) if member else path) as pdf:
+                total = len(pdf)
+                page = pdf[_page_index(number, total)]
+                text = page.get_textpage().get_text_bounded().replace("\r\n", "\n")
+                text = text.strip() or "(No embedded text on this page. Use image_view to inspect it.)"
+            label = "Page"
+        elif suffix == ".pptx":
+            source = io.BytesIO(read_zip_member(path, member)) if member else path
+            text, total = _slide_text(source, number)
+            text = text or "(No slide text. Use zip_list for embedded media under ppt/media/.)"
+            label = "Slide"
+        else:
+            return fail("document_read accepts PDF and PPTX files.")
+        return ToolExecutionOutput(True, f"{name} — {label} {number} of {total}\n{text}")
+    except (OSError, ValueError, RuntimeError, BadZipFile, ET.ParseError) as exc:
+        return fail(str(exc))
+
+
+def handle_image_view(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecutionOutput:
+    try:
+        path = resolve_windows_path(get_str(args, "path", required=True), ctx.cwd)
+        member = get_str(args, "member")
+        number = get_int(args, "page", 1)
+        name = member or path.name
+        if Path(name).suffix.lower() == ".pdf":
+            with pdfium.PdfDocument(read_zip_member(path, member) if member else path) as pdf:
+                page = pdf[_page_index(number, len(pdf))]
+                size = max(page.get_size())
+                if size <= 0:
+                    return fail("PDF page has no renderable area.")
+                bitmap = page.render(scale=min(3, PREVIEW_EDGE / size))
+                try:
+                    preview = bitmap.to_pil().convert("RGB")
+                finally:
+                    bitmap.close()
+            name += f" (page {number})"
+        else:
+            if number != 1:
+                return fail("The page argument selects a PDF page. Images use the first frame.")
+            source = io.BytesIO(read_zip_member(path, member)) if member else path
+            with Image.open(source, formats=_IMAGE_FORMATS) as original:
+                if original.width * original.height > 64_000_000:
+                    return fail("Image exceeds the 64 megapixel preview limit.")
+                original.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE), Image.Resampling.LANCZOS)
+                rgba = ImageOps.exif_transpose(original).convert("RGBA")
+                preview = Image.new("RGB", rgba.size, "white")
+                preview.paste(rgba, mask=rgba.getchannel("A"))
+        ctx.captures_dir.mkdir(parents=True, exist_ok=True)
+        output = ctx.captures_dir / f"preview-{uuid4().hex}.jpg"
+        try:
+            preview.save(output, "JPEG", quality=88)
+        except OSError:
+            output.unlink(missing_ok=True)
+            raise
+        return ToolExecutionOutput(
+            ok=True,
+            output=f"{name}: {preview.width}×{preview.height} preview {output.name}.",
+            artifacts=[str(output)],
+        )
+    except (OSError, ValueError, RuntimeError, BadZipFile, Image.DecompressionBombError) as exc:
+        return fail(str(exc))
+
+
+DOCUMENT_TOOLS = [
+    ToolSpec(
+        name="document_read",
+        risk=RiskLevel.READ,
+        description="Read embedded text from one PDF page or PowerPoint slide.",
+        parameters={**_SOURCE_ARGS, "page": "1-based page or slide (default 1)"},
+        handler=handle_document_read,
+    ),
+    ToolSpec(
+        name="image_view",
+        risk=RiskLevel.DESKTOP,
+        description="Share an image or rendered PDF page with Gemini for visual inspection. "
+                    "Also accepts images inside ZIP or PPTX files.",
+        parameters={**_SOURCE_ARGS, "page": "1-based PDF page (default 1)"},
+        handler=handle_image_view,
+    ),
+]

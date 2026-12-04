@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 from websockets.sync.client import connect
 
 from win_gemini_cli import cli, clipboard
@@ -61,6 +64,7 @@ class FakeNeonBridge:
             "tab": {**GEMINI_TAB, "id": tab_id},
             "chat_path": params.get("chat_path") or "/app",
             "submitted": params.get("submit", True),
+            "image_count": len(params.get("images", [])),
         }
 
     def poll_events(self) -> list:
@@ -138,6 +142,29 @@ def test_autopilot_needs_a_connected_extension_with_the_neon_feature():
     assert not GeminiAutopilot(FakeNeonBridge(), enabled=False).active
 
 
+def test_unconfirmed_submission_keeps_a_clipboard_copy(tmp_path, clipboard_spy, monkeypatch):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    monkeypatch.setattr(bridge, "request", lambda *args, **kwargs: {"submitted": False})
+    assert cli._deliver(session, "tool result", "test result") == "clipboard"
+    assert clipboard_spy == ["tool result"] and session.autopilot.auto_turns == 0
+
+
+def test_image_batch_size_and_receipt_are_checked(tmp_path, monkeypatch):
+    bridge = FakeNeonBridge(features=("neon", "neon_images"))
+    ap = GeminiAutopilot(bridge)
+    paths = (tmp_path / "first.jpg", tmp_path / "second.jpg")
+    for path in paths:
+        path.write_bytes(b"jpeg")
+    monkeypatch.setattr("win_gemini_cli.autopilot.MAX_IMAGE_BATCH_BYTES", 7)
+    with pytest.raises(BridgeError, match="limit"):
+        ap.send("previews", images=paths)
+    assert not bridge.sent
+    monkeypatch.setattr(bridge, "request", lambda *args, **kwargs: {"submitted": True, "image_count": 0})
+    with pytest.raises(BridgeError, match="confirm"):
+        ap.send("preview", images=paths[:1])
+
+
 def test_stale_replies_and_cross_source_duplicates():
     ap = GeminiAutopilot(FakeNeonBridge())
     assert ap.is_stale(_reply(finished_at=(ap.started_at - 60) * 1000))
@@ -185,6 +212,43 @@ def test_final_answer_is_shown_and_nothing_is_sent(tmp_path: Path, clipboard_spy
     out = capsys.readouterr().out
     assert "The repo has 3 files [/bold] and a README." in out and "Neon is done" in out
     assert bridge.sent == [] and clipboard_spy == []
+
+
+@pytest.mark.parametrize("feature,approve", [(True, True), (False, True), (True, False)])
+def test_image_view_approval_delivery_and_clipboard(tmp_path, clipboard_spy, monkeypatch, feature, approve):
+    bridge = FakeNeonBridge(features=("neon", "neon_images") if feature else ("neon",))
+    session = _session(tmp_path, bridge)
+    Image.new("RGB", (9, 7), "blue").save(tmp_path / "lesson.png")
+    approvals = []
+
+    def confirm(call, *_):
+        approvals.append(call.tool)
+        return "yes" if approve else "no"
+
+    monkeypatch.setattr(cli, "_prompt_confirmation", confirm)
+    call = json.dumps({"tool_calls": [{"tool": "image_view", "args": {"path": "lesson.png"}}]})
+    cli._handle_neon_reply(session, _reply(code=call))
+    assert approvals == ["image_view"]
+    if not approve:
+        assert not session.runner.last_artifacts
+        assert "DENIED" in bridge.sent[0]["text"] and "images" not in bridge.sent[0]
+    elif feature:
+        sent, = bridge.sent
+        img, = sent["images"]
+        with Image.open(io.BytesIO(base64.b64decode(img["data"]))) as decoded:
+            assert decoded.size == (9, 7) and decoded.format == "JPEG"
+        assert img["name"] in sent["text"] and img["data"] not in sent["text"]
+        assert img["data"] not in session.runner.log_path.read_text(encoding="utf-8")
+        cli._handle_neon_reply(session, _reply(code=CALL_JSON))
+        assert "images" not in bridge.sent[-1]
+    else:
+        assert not bridge.sent and "lesson.png" in clipboard_spy[-1]
+        copied = []
+        monkeypatch.setattr(clipboard, "set_image_file", copied.append)
+        cli._handle_command_action("i", session)
+        assert str(copied[0]) == session.runner.last_artifacts[0]
+        cli._handle_command_action("r", session)
+        assert clipboard_spy[-1] == clipboard_spy[0]
 
 
 def test_replies_are_ignored_when_stale_or_with_the_autopilot_off(tmp_path: Path, clipboard_spy: list[str]):

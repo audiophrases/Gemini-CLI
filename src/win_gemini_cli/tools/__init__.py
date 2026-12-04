@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from ..models import ToolSpec
+from .archives import ZIP_LIST
 from .browser import BROWSER_TOOLS
 from .desktop import DESKTOP_TOOLS
+from .documents import DOCUMENT_TOOLS
 from .filesystem import FILESYSTEM_TOOLS
 from .git_tools import GIT_TOOLS
 from .shell import SHELL_TOOLS
@@ -16,6 +18,8 @@ def get_all_tools() -> list[ToolSpec]:
     """Return all registered tools in deterministic catalog order."""
     return [
         *FILESYSTEM_TOOLS,
+        ZIP_LIST,
+        *DOCUMENT_TOOLS,
         *GIT_TOOLS,
         *SHELL_TOOLS,
         *SYSTEM_TOOLS,

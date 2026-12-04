@@ -134,7 +134,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             r"[bold]\[m][/bold] paste manually  "
             r"[bold]\[b][/bold] copy bootstrap  "
             r"[bold]\[r][/bold] re-copy last  "
-            r"[bold]\[i][/bold] copy screenshot  "
+            r"[bold]\[i][/bold] copy image  "
             r"[bold]\[e][/bold] picked element  "
             r"[bold]\[g][/bold] Gemini autopilot  "
             r"[bold]\[a][/bold] approval mode  "
@@ -284,7 +284,7 @@ class RelaySession:
     auto_watch: bool
     parse_errors_in_row: int = 0
     # A message left on the clipboard when the autopilot paused itself; [g] sends it once resumed.
-    held_outbound: tuple[str, str] | None = None
+    held_outbound: tuple[str, str, tuple[Path, ...]] | None = None
     told_autopilot_off: bool = False
 
 
@@ -296,6 +296,7 @@ def _deliver(
     new_chat: bool = False,
     submit: bool = True,
     automatic: bool = False,
+    images: tuple[Path, ...] = (),
 ) -> str:
     """Hand an outbound message to Neon: typed into Gemini by the extension when possible, else the clipboard.
 
@@ -304,17 +305,19 @@ def _deliver(
     Returns "gemini", "clipboard" or "failed".
     """
     ap = session.autopilot
+    check_draft = False
     if ap.active and automatic and ap.auto_turns >= ap.max_auto_turns:
         ap.enabled = False
-        session.held_outbound = (text, what)
+        session.held_outbound = (text, what, images)
         console.print(
             f"[yellow]Paused the Gemini autopilot after {ap.max_auto_turns} automatic turns in a row. "
             r"Press \[g] to send this and carry on, or paste it into Gemini yourself.[/yellow]"
         )
     elif ap.active:
         try:
-            receipt = ap.send(text, new_chat=new_chat, submit=submit)
+            receipt = ap.send(text, new_chat=new_chat, submit=submit, images=images)
         except BridgeError as exc:
+            check_draft = True
             console.print(f"[yellow]Could not type into Gemini: {escape(str(exc))}[/yellow]")
         else:
             ap.auto_turns = ap.auto_turns + 1 if automatic else 0
@@ -331,14 +334,23 @@ def _deliver(
     try:
         session.relay_state.publish_outbound(text)
     except clipboard.ClipboardError as exc:
+        session.relay_state.remember_outbound(text)
         console.print(f"[red]Clipboard write failed: {escape(str(exc))}[/red]")
         console.print(Panel(Text(text), title="Copy Manually", border_style="yellow"))
-        return "failed"
-    console.print(
-        f"[bold green]✓ Copied {escape(what)} ({len(text)} chars) to clipboard — "
-        "switch to Chrome (Neon) and press Ctrl+V![/bold green]"
-    )
-    return "clipboard"
+        via = "failed"
+    else:
+        via = "clipboard"
+        console.print(f"[bold green]✓ Copied {escape(what)} ({len(text)} chars) to clipboard.[/bold green]")
+        if check_draft:
+            console.print("Check the latest Gemini turn and draft. If the text is missing, paste it with Ctrl+V.")
+        else:
+            console.print("Paste the text into Gemini with Ctrl+V.")
+    if images:
+        console.print(
+            f"[cyan]This result includes {len(images)} image preview(s). Before sending the draft, "
+            r"use \[i] to copy each missing preview and paste it into the same message. \[r] restores the text.[/cyan]"
+        )
+    return via
 
 
 def _print_neon_answer(text: str, title: str = "Neon's answer") -> None:
@@ -436,19 +448,15 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
     console.print(summary_table)
 
     result_block = format_tool_results(outcomes, runner.ctx)
-    via = _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "gemini")
+    images = tuple(
+        Path(path)
+        for out in outcomes if out.call.tool == "image_view" and out.status == "ok"
+        for path in out.artifacts
+    )
+    _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "gemini", images=images)
 
-    if any(out.artifacts for out in outcomes):
-        if via == "gemini":
-            console.print(
-                r"[cyan]Screenshot saved! If Neon needs to see it, press [bold]\[i][/bold] to copy the PNG "
-                "and paste it into Gemini.[/cyan]"
-            )
-        else:
-            console.print(
-                r"[cyan]Screenshot saved! Press [bold]\[i][/bold] to copy the PNG image to clipboard for Neon, "
-                r"then [bold]\[r][/bold] to put the text tool result back on clipboard.[/cyan]"
-            )
+    if any(out.call.tool == "win_screenshot" and out.artifacts for out in outcomes):
+        console.print(r"[cyan]Screenshot saved. Press \[i] to copy it, or Neon can request image_view.[/cyan]")
 
 
 def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
@@ -576,16 +584,28 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
 
     if key == "i":
         if not runner.last_artifacts:
-            console.print("[yellow]No screenshot captured yet in this session.[/yellow]")
+            console.print("[yellow]No image preview or screenshot available in this session.[/yellow]")
             return True
         img_path = Path(runner.last_artifacts[-1])
-        if not img_path.exists():
-            console.print(f"[red]Artifact missing: {img_path}[/red]")
+        if len(runner.last_artifacts) > 1:
+            for index, artifact in enumerate(runner.last_artifacts, 1):
+                console.print(Text(f"  {index}. {Path(artifact).name}"))
+            choice = input("Image number (blank to cancel): ").strip()
+            try:
+                index = int(choice)
+            except ValueError:
+                return True
+            if not 1 <= index <= len(runner.last_artifacts):
+                return True
+            img_path = Path(runner.last_artifacts[index - 1])
+        try:
+            clipboard.set_image_file(img_path)
+        except (OSError, clipboard.ClipboardError) as exc:
+            console.print(Text(f"Could not copy {img_path.name}: {exc}", style="red"))
             return True
-        clipboard.set_image_file(img_path)
         relay_state.sync_sequence()
         console.print(
-            f"[green]✓ Copied screenshot image ({img_path.name}) to clipboard! "
+            f"[green]✓ Copied image ({escape(img_path.name)}) to clipboard! "
             r"Paste into Neon with Ctrl+V, then press \[r] to restore text result.[/green]"
         )
         return True
@@ -636,7 +656,8 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         if not ap.available:
             console.print("[dim]It starts working once the Chrome extension (0.2 or later) is connected.[/dim]")
         if held is not None:
-            _deliver(session, *held)
+            text, what, images = held
+            _deliver(session, text, what, images=images)
         return True
 
     if key == "a":
@@ -850,7 +871,7 @@ def _run_relay_session(
             )
         elif via == "clipboard":
             console.print(
-                "[bold]Step 2:[/bold] Switch to [cyan]Chrome -> gemini.google.com (Neon)[/cyan] and press [bold]Ctrl+V[/bold].\n"
+                "[bold]Step 2:[/bold] Open the Gemini chat in Chrome and send the bootstrap if it is still pending.\n"
                 "[bold]Step 3:[/bold] When Neon replies with a JSON tool call, click [bold]Copy[/bold] in Chrome."
             )
             if autopilot.enabled:

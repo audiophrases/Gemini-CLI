@@ -13,12 +13,15 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 from ..models import ExecutionContext, RiskLevel, ToolExecutionOutput, ToolSpec
+from .archives import read_zip_member
 from .common import fail, get_bool, get_int, get_str, resolve_windows_path
 
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache"}
 _MAX_SEARCH_FILE_BYTES = 1_500_000
+_MAX_EXPLICIT_SEARCH_BYTES = 32 * 1024 * 1024
 
 
 def _format_size(size: int) -> str:
@@ -78,9 +81,12 @@ def _send_to_recycle_bin(path: Path) -> None:
 
 
 def _read_text_smart(path: Path) -> str:
-    raw = path.read_bytes()
+    return _decode_text(path.read_bytes(), str(path))
+
+
+def _decode_text(raw: bytes, name: str) -> str:
     if b"\x00" in raw[:8192]:
-        raise ValueError(f"'{path}' appears to be a binary file ({len(raw)} bytes).")
+        raise ValueError(f"'{name}' appears to be a binary file ({len(raw)} bytes).")
     for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             return raw.decode(encoding)
@@ -164,6 +170,9 @@ def handle_fs_read(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecution
         target = resolve_windows_path(get_str(args, "path", required=True), ctx.cwd)
         start_line = get_int(args, "start_line", 1, minimum=1)
         end_line = get_int(args, "end_line", start_line + 199, minimum=start_line)
+        member = get_str(args, "member")
+        offset = get_int(args, "offset", 0, minimum=0)
+        limit = get_int(args, "limit", 4000, minimum=1, maximum=8000)
     except ValueError as exc:
         return fail(str(exc))
 
@@ -173,20 +182,36 @@ def handle_fs_read(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecution
         return fail(f"Path is a directory, not a file: {target}")
 
     try:
-        content = _read_text_smart(target)
-    except (OSError, ValueError) as exc:
+        raw = read_zip_member(target, member) if member else target.read_bytes()
+        if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            content = raw.decode("utf-32")
+        elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            content = raw.decode("utf-16")
+        else:
+            content = _decode_text(raw, member or str(target))
+    except (OSError, ValueError, BadZipFile, RuntimeError) as exc:
         return fail(str(exc))
+
+    name = target.as_posix() + (f"!{member}" if member else "")
+    if "offset" in args or "limit" in args:
+        if "start_line" in args or "end_line" in args:
+            return fail("Choose either character offsets or line ranges.")
+        end = min(offset + limit, len(content))
+        header = f"File: {name} ({len(content)} chars, offset {offset})"
+        if end < len(content):
+            header += f" Next offset: {end}."
+        return ToolExecutionOutput(True, header + "\n" + content[offset:end])
 
     lines = content.splitlines()
     total_lines = len(lines)
     if total_lines == 0:
-        return ToolExecutionOutput(ok=True, output=f"File: {target.as_posix()} (0 lines, empty)")
+        return ToolExecutionOutput(ok=True, output=f"File: {name} (0 lines, empty)")
 
     start_idx = min(start_line, total_lines) - 1
     end_idx = min(end_line, total_lines)
     width = len(str(end_idx))
     numbered = [f"{i:>{width}}: {lines[i - 1]}" for i in range(start_idx + 1, end_idx + 1)]
-    header = f"File: {target.as_posix()} (lines {start_idx + 1}-{end_idx} of {total_lines})"
+    header = f"File: {name} (lines {start_idx + 1}-{end_idx} of {total_lines})"
     return ToolExecutionOutput(ok=True, output=header + "\n" + "\n".join(numbered))
 
 
@@ -305,6 +330,7 @@ def handle_fs_search(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecuti
         return fail(f"Invalid regex '{query}': {exc}")
 
     matches: list[str] = []
+    skipped_large = 0
     files_to_scan: list[Path] = []
     if root_dir.is_file():
         files_to_scan.append(root_dir)
@@ -318,15 +344,24 @@ def handle_fs_search(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecuti
 
     for fpath in files_to_scan:
         try:
-            if fpath.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+            size = fpath.stat().st_size
+            if fpath == root_dir and size > _MAX_EXPLICIT_SEARCH_BYTES:
+                return fail(f"{fpath} exceeds the 32 MiB limit for a single-file search.")
+            if fpath != root_dir and size > _MAX_SEARCH_FILE_BYTES:
+                skipped_large += 1
                 continue
             text = _read_text_smart(fpath)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if fpath == root_dir:
+                return fail(str(exc))
             continue
         rel = fpath.name if root_dir.is_file() else fpath.relative_to(root_dir).as_posix()
         for line_no, line in enumerate(text.splitlines(), start=1):
-            if pattern.search(line):
-                matches.append(f"{rel}:{line_no}: {line.strip()[:220]}")
+            match = pattern.search(line)
+            if match:
+                start = max(0, match.start() - 70)
+                snippet = line[start:start + 220].strip()
+                matches.append(f"{rel}:{line_no}: {'…' if start else ''}{snippet}")
                 if len(matches) >= max_matches:
                     break
         if len(matches) >= max_matches:
@@ -335,6 +370,8 @@ def handle_fs_search(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecuti
     header = f"Search '{query}' in {root_dir.as_posix()}: {len(matches)} match(es)"
     if len(matches) >= max_matches:
         header += f" [capped at {max_matches}]"
+    if skipped_large:
+        header += f" [skipped {skipped_large} large file(s) in directory scan; pass a file path to search one]"
     return ToolExecutionOutput(ok=True, output=header + ("\n" + "\n".join(matches) if matches else "\n(no matches)"))
 
 
@@ -480,18 +517,21 @@ FILESYSTEM_TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="fs_read",
         risk=RiskLevel.READ,
-        description="Read a text file with line numbers and explicit line range.",
+        description="Read text or JSON by line range or character offset, including a named ZIP member.",
         parameters={
             "path": "string (required)",
             "start_line": "int 1-based (default 1)",
             "end_line": "int inclusive (default start_line+199)",
+            "member": "exact member in ZIP (optional)",
+            "offset": "0-based character offset for long lines or minified JSON (instead of line range)",
+            "limit": "characters in offset mode (default 4000, max 8000)",
         },
         handler=handle_fs_read,
     ),
     ToolSpec(
         name="fs_search",
         risk=RiskLevel.READ,
-        description="Search text or regex across files in a file or directory.",
+        description="Search for text or regex matches. Pass a file path to include large JSON files.",
         parameters={
             "path": "string (optional, defaults to cwd)",
             "query": "string (required)",

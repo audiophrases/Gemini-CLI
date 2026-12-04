@@ -428,7 +428,10 @@ async function neonSend(params) {
   // does not take focus from the terminal. Text left in the box for the user to finish also focuses Chrome.
   if (params.activate !== false || !submit) await chrome.tabs.update(tab.id, { active: true });
   if (!submit) await chrome.windows.update(tab.windowId, { focused: true });
-  const result = await callNeon(tab, 'send', { text: String(params.text ?? ''), submit, timeout_ms: timeoutMs });
+  const result = await callNeon(tab, 'send', {
+    text: String(params.text ?? ''), images: params.images || [], submit, timeout_ms: timeoutMs,
+    chat_path: chatPath(tab.url),
+  });
   return { tab: tabSummary(await chrome.tabs.get(tab.id)), ...result };
 }
 

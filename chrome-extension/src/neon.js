@@ -55,8 +55,12 @@
     return (editor?.innerText || '').trim();
   }
 
+  function composer(editor) {
+    return editor?.closest('input-area-v2') || editor?.closest('input-container, fieldset, form');
+  }
+
   function inputButtons(editor) {
-    const area = editor?.closest('input-area-v2, input-container, fieldset, form') || document;
+    const area = composer(editor) || document;
     return [...area.querySelectorAll('button')].filter(visible);
   }
 
@@ -77,6 +81,7 @@
     return (
       icons.includes('arrow_upward') ||
       icons.includes('send') ||
+      button.matches('[data-test-id="send-button"]') ||
       button.classList.contains('send-button') ||
       /^send\b/i.test(button.getAttribute('aria-label') || '')
     );
@@ -264,20 +269,25 @@
   // A synthetic paste goes through Gemini's own paste handling, like Ctrl+V: fast even for long text, and
   // it keeps line breaks. If the page ignores it, fall back to the editing command typing would use.
   function insertText(editor, text) {
+    const before = editorText(editor);
     editor.focus();
     placeCaretAtEnd(editor);
     const data = new DataTransfer();
     data.setData('text/plain', text);
     const paste = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
     editor.dispatchEvent(paste);
-    if (!paste.defaultPrevented) document.execCommand('insertText', false, text);
+    if (!paste.defaultPrevented && editorText(editor) === before) document.execCommand('insertText', false, text);
   }
 
   function pressEnter(editor) {
+    editor.focus();
+    let keydownHandled = false;
     for (const type of ['keydown', 'keypress', 'keyup']) {
-      editor.dispatchEvent(
+      if (type === 'keypress' && keydownHandled) continue;
+      const unhandled = editor.dispatchEvent(
         new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }),
       );
+      if (type === 'keydown') keydownHandled = !unhandled;
     }
   }
 
@@ -290,14 +300,58 @@
       : ' The Gemini tab is in the background; bringing Chrome to the front may help.';
   }
 
-  async function send({ text, submit = true, timeout_ms: timeoutMs = 120_000 } = {}) {
+  function hasModal() {
+    return [...document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], mat-dialog-container')]
+      .some(visible);
+  }
+
+  function previews(editor) {
+    const selector = 'uploader-file-preview, file-preview, [data-test-id*="file-preview"], ' +
+      '[data-test-id*="image-preview"], img[src^="blob:"], img[src^="data:image/jpeg"], img[src^="data:image/png"]';
+    const nodes = [...(composer(editor)?.querySelectorAll(selector) || [])].filter(visible);
+    return nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+  }
+
+  function imagesReady(editor, images) {
+    const items = previews(editor);
+    if (items.length !== images.length) return false;
+    const thumbnailsLoaded = items.every((node) => {
+      const img = node.matches('img') ? node : node.querySelector('img');
+      return img?.complete && img.naturalWidth > 0;
+    });
+    const namesVisible = images.every(({ name }) => items.some((node) =>
+      [node.textContent, node.title, node.getAttribute('aria-label')].some((value) => value?.includes(name))));
+    const uploading = [...composer(editor).querySelectorAll('[aria-busy="true"], [role="progressbar"], mat-progress-spinner')]
+      .some(visible);
+    return (thumbnailsLoaded || namesVisible) && !uploading;
+  }
+
+  function pasteImages(editor, images) {
+    const data = new DataTransfer();
+    for (const { name, data: encoded } of images) {
+      const bytes = Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0));
+      data.items.add(new File([bytes], name, { type: 'image/jpeg' }));
+    }
+    editor.focus();
+    editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }
+
+  const normalize = (value) => value.replace(/\s+/gu, ' ').trim();
+
+  async function send({ text, images = [], submit = true, timeout_ms: timeoutMs = 120_000,
+                        chat_path: expectedPath = location.pathname } = {}) {
     if (typeof text !== 'string' || !text.trim()) throw new Error('There is nothing to send.');
     const deadline = Date.now() + timeoutMs;
-    const editor = await waitFor(
+    const remaining = (max) => Math.min(max, deadline - Date.now());
+    let editor = await waitFor(
       findEditor,
       Math.min(20_000, timeoutMs),
       "Gemini's prompt box did not appear. Make sure the tab is signed in and has finished loading.",
     );
+    const checkChat = () => {
+      if (!sameChat(expectedPath, location.pathname)) throw new Error('The Gemini tab changed chats during delivery.');
+    };
+    checkChat();
     const draft = editorText(editor);
     if (!submit) {
       // Put it in the box for the user to add a question; keep whatever they already typed.
@@ -309,35 +363,77 @@
       throw new Error("Gemini's prompt box already has unsent text. Send or clear it, then try again.");
     }
     await waitFor(
-      () => !generating(editor),
+      () => !generating(),
       deadline - Date.now(),
       `Gemini is still writing its previous answer.${hiddenHint()}`,
     );
 
+    // Gemini can replace the editor as it finishes its answer. Reacquire it before touching the draft.
+    checkChat();
+    editor = findEditor();
+    if (!editor || editorText(editor) || hasModal() || previews(editor).length) {
+      throw new Error("Check Gemini's prompt box for a dialog, draft, or existing attachment.");
+    }
+    if (images.length) {
+      pasteImages(editor, images);
+      await waitFor(() => imagesReady(findEditor(), images), remaining(20_000),
+        'Gemini did not confirm all image previews. Check the attachments in the draft.');
+      checkChat();
+      editor = findEditor();
+      if (!editor || editorText(editor) || hasModal()) throw new Error("Gemini's draft changed during image upload.");
+    }
     scan(); // settle anything that just finished, then treat the rest of the page as history
     for (const response of responses()) {
       if (!tracked.has(response)) handled.add(response);
     }
-    const queriesBefore = document.querySelectorAll('user-query').length;
+    const queriesBefore = new Set(document.querySelectorAll('user-query'));
+    const expected = normalize(text);
     insertText(editor, text);
-    await waitFor(() => editorText(editor), 3000, 'Gemini did not accept the text in its prompt box.');
+    const ownsDraft = () => {
+      checkChat();
+      const live = findEditor();
+      return live && !hasModal() && normalize(editorText(live)) === expected &&
+        (!images.length || imagesReady(live, images)) && live;
+    };
+    await waitFor(ownsDraft, remaining(4000), 'Gemini did not accept the complete draft.');
 
+    const sendButton = () => inputButtons(findEditor()).find((b) => isSendButton(b) && !isDisabled(b));
+    const button = await waitFor(sendButton, remaining(images.length ? 15_000 : 5000), null);
+    const live = ownsDraft();
+    if (!live || Date.now() >= deadline || (!button && (images.length || inputButtons(live).some(isSendButton)))) {
+      throw new Error('The draft changed or Gemini has not enabled Send. Check the draft before sending.');
+    }
+    const submittedDraft = editorText(live);
+    const newQueries = () => [...document.querySelectorAll('user-query')].filter((q) => !queriesBefore.has(q));
+    const accepted = () => {
+      checkChat();
+      const queries = newQueries();
+      const current = findEditor();
+      return generating() || queries.some((q) => normalize(q.innerText).includes(expected)) ||
+        (queries.length && current && !editorText(current));
+    };
     expectReply = true;
     sentPath = location.pathname;
-    const button = await waitFor(() => inputButtons(editor).find((b) => isSendButton(b) && !isDisabled(b)), 5000, null);
-    if (button) button.click();
-    else pressEnter(editor);
     try {
+      if (button) button.click();
+      else pressEnter(live);
+      if (button && !await waitFor(accepted, remaining(3000))) {
+        // A click can be ignored while the input controls settle. Retry only the submission,
+        // and only if the exact draft is still present in the same idle composer.
+        const retryEditor = ownsDraft();
+        if (retryEditor === live && editorText(live) === submittedDraft && !newQueries().length &&
+            Date.now() < deadline && sendButton() && !accepted()) pressEnter(live);
+      }
       await waitFor(
-        () => document.querySelectorAll('user-query').length > queriesBefore || generating(editor) || !editorText(editor),
-        15_000,
-        `Gemini did not send the message: a dialog may be in the way, or its send button changed.${hiddenHint()}`,
+        accepted,
+        remaining(15_000),
+        `Could not confirm submission. Check the latest turn and draft before sending again.${hiddenHint()}`,
       );
     } catch (err) {
       expectReply = false;
       throw err;
     }
-    return { chat_path: location.pathname, submitted: true };
+    return { chat_path: location.pathname, submitted: true, image_count: images.length };
   }
 
   function status() {
