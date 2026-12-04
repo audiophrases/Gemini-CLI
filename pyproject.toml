@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+gemini-cli = "win_gemini_cli.cli:main"
 win-gemini = "win_gemini_cli.cli:main"
 
 [dependency-groups]

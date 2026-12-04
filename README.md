@@ -1,41 +1,46 @@
-# Win-Gemini Clipboard Relay CLI (`win-gemini`)
+# Gemini-CLI (`gemini-cli` / `win-gemini`)
 
 Zero-API-Key Windows OS agentic clipboard relay for **Gemini Neon** (`https://gemini.google.com/app`).
 
-Because the `gemini.google.com` web chat does not expose a developer API key or native tool-calling endpoint, `win-gemini` bridges your local Windows machine and your open Gemini Neon browser tab transparently through the Windows clipboard—with **no cookie extraction, no credential scraping, and no browser automation**.
+Because the `gemini.google.com` web chat does not expose a developer API key or native tool-calling endpoint, `gemini-cli` bridges your local Windows machine and your open Gemini Neon browser tab transparently through the Windows clipboard—with **no cookie extraction, no credential scraping, and no browser automation**.
 
 ## Quick Start
 
-### Installing on Another Windows Machine
+### Installing or Updating on Any Windows Machine
 
-Copy this folder (or clone the repository) onto the target Windows 10/11 PC and double-click **`install.bat`** (or run it in a terminal):
+Copy this folder (or clone the repository) onto any Windows 10/11 PC and double-click **`install.bat`** (or run it in a terminal):
 
 ```bat
 install.bat
 ```
 
 `install.bat` automatically:
-1. Installs [`uv`](https://docs.astral.sh/uv/) if not already present (and `uv` automatically provisions Python 3.13+ if Python is not installed).
-2. Creates the local `.venv` and installs dependencies (`uv sync --no-dev`).
-3. Installs the global `win-gemini` command onto your user `PATH` (`uv tool install --force .` + `uv tool update-shell`).
-
-Pass `--local-only` if you only want the local `.venv` without adding `win-gemini` globally.
-
-### Running the CLI
-
-From any new terminal (after running `install.bat`), or directly from `c:\Users\Admin\Gemini CLI`:
+1. Installs [`uv`](https://docs.astral.sh/uv/) if not already present (and `uv` automatically provisions Python 3.13+ if Python is missing).
+2. Syncs the local `.venv` (`uv sync --no-dev`).
+3. Installs/refreshes **`gemini-cli`** (and alias `win-gemini`) globally onto your Windows user `PATH` (`uv tool install --force --reinstall-package win-gemini-cli` + `uv tool update-shell`).
+4. Records the source folder in `%LOCALAPPDATA%\win-gemini-cli\source_dir.txt` so you can update from anywhere with:
 
 ```powershell
-# Interactive auto-watch mode
-uv run win-gemini
-
-# Or launch with an initial task right away
-uv run win-gemini -t "Check which process is listening on port 8000 and inspect my Desktop"
+gemini-cli --update
 ```
 
-Convenience launchers are also provided:
-- `.\win_gemini_cli.ps1` (PowerShell)
-- `win_gemini_cli.bat` (Command Prompt / Explorer double-click)
+Useful `install.bat` options:
+- `install.bat --update` — runs `git pull --ff-only` (when a Git remote exists), upgrades packages, and refreshes `gemini-cli`.
+- `install.bat --editable` — links the global command directly to the source checkout.
+- `install.bat --local-only` — only creates the local `.venv` without installing globally.
+- `install.bat --uninstall` — removes the global tool install.
+
+### Running from Any Repo or Folder
+
+Once installed, open any terminal inside any project/repo and run:
+
+```powershell
+gemini-cli
+# or with an initial task right away:
+gemini-cli -t "Check git status, review diffs, and check listening port 8000"
+```
+
+Runtime logs and screenshot captures are saved in `%LOCALAPPDATA%\win-gemini-cli\` so your Git repos stay clean. Local launchers (`.\win_gemini_cli.ps1` and `win_gemini_cli.bat`) also work directly from `c:\Users\Admin\Gemini CLI`.
 
 ### Typical Workflow (3-Second Loop)
 
@@ -73,9 +78,10 @@ Convenience launchers are also provided:
   - Environment variables and registry values whose names match secret patterns (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, etc.) are automatically redacted.
   - Every executed and denied tool call is logged to `.relay_logs/relay_<timestamp>.jsonl`.
 
-## Available Windows OS Tools (22 tools)
+## Available Windows OS Tools (27 tools)
 
 - **Filesystem:** `fs_list`, `fs_read`, `fs_search`, `fs_find`, `fs_write`, `fs_edit`, `fs_manage`
+- **Git:** `git_status`, `git_diff`, `git_log`, `git_commit`, `git_push`
 - **Shells:** `win_powershell`, `win_cmd`
 - **System & Registry:** `win_system_info`, `win_processes`, `win_kill_process`, `win_services`, `win_network`, `win_installed_apps`, `win_registry_read`
 - **Desktop & Screen:** `win_windows_list`, `win_window_action`, `win_open`, `win_screenshot`, `win_clipboard_get`

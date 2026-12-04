@@ -87,9 +87,13 @@ def test_web_fetch_local_html_and_json(tmp_path: Path):
 
 
 def test_cli_manual_paste_end_to_end(tmp_path: Path, monkeypatch):
-    (tmp_path / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    data_dir = tmp_path / "appdata"
+    (repo_dir / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")
     published: list[str] = []
 
+    monkeypatch.setenv("WIN_GEMINI_DATA_DIR", str(data_dir))
     monkeypatch.setattr(clipboard, "set_text", lambda text: published.append(text))
     monkeypatch.setattr(clipboard, "get_sequence_number", lambda: 1)
 
@@ -97,8 +101,37 @@ def test_cli_manual_paste_end_to_end(tmp_path: Path, monkeypatch):
     inputs = iter(["m", pasted_payload, "END", "q"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
 
-    rc = cli.main(["--cwd", str(tmp_path), "--manual", "--no-clipboard-init"])
+    rc = cli.main(["--cwd", str(repo_dir), "--manual", "--no-clipboard-init"])
     assert rc == 0
     assert len(published) == 1
     assert "win-gemini-ok" in published[0]
     assert "[WINDOWS TOOL RESULT | win-gemini-relay/v1]" in published[0]
+    assert not (repo_dir / ".relay_logs").exists()
+    assert (data_dir / "logs").is_dir()
+
+
+def test_self_update_dispatches_inline_or_detached(tmp_path: Path, monkeypatch):
+    source_dir = tmp_path / "src_repo"
+    source_dir.mkdir()
+    (source_dir / "install.bat").write_text("@echo off\n", encoding="utf-8")
+
+    data_dir = tmp_path / "appdata"
+    data_dir.mkdir()
+    (data_dir / "source_dir.txt").write_text(str(source_dir), encoding="utf-8")
+    monkeypatch.setenv("WIN_GEMINI_DATA_DIR", str(data_dir))
+
+    ran: list[list[str]] = []
+
+    class DummyProc:
+        returncode = 0
+
+    monkeypatch.setattr(cli, "_is_running_from_uv_tool_env", lambda: False)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **_kw: ran.append(cmd) or DummyProc())
+    assert cli.main(["--update"]) == 0
+    assert ran and "--update" in ran[0]
+
+    popens: list[list[str]] = []
+    monkeypatch.setattr(cli, "_is_running_from_uv_tool_env", lambda: True)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **_kw: popens.append(cmd))
+    assert cli.main(["--update"]) == 0
+    assert popens and "start" in popens[0]

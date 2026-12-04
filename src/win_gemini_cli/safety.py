@@ -6,7 +6,9 @@ import re
 from dataclasses import dataclass
 
 from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolSpec
+from .tools.common import resolve_windows_path
 from .tools.filesystem import build_write_edit_preview
+from .tools.git_tools import build_git_preview, get_current_branch
 
 _DANGEROUS_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(format-volume|diskpart|bcdedit|cipher\s+/w)\b", re.IGNORECASE), "Disk/boot destructive system utility"),
@@ -57,6 +59,21 @@ def assess_tool_call(
                 reasons.append(desc)
         if call.tool == "win_kill_process" and call.args.get("force"):
             reasons.append("Force-terminates process without graceful shutdown")
+        if call.tool == "git_push":
+            if call.args.get("force_with_lease") is True:
+                high_danger = True
+                reasons.append("Uses --force-with-lease (rewrites remote branch history)")
+            try:
+                repo_dir = resolve_windows_path(
+                    call.args.get("repo_path") if isinstance(call.args.get("repo_path"), str) else None,
+                    ctx.cwd,
+                    default=ctx.cwd,
+                )
+            except ValueError:
+                repo_dir = ctx.cwd
+            branch_name = str(call.args.get("branch") or get_current_branch(repo_dir) or "").lower()
+            if branch_name in {"main", "master"}:
+                reasons.append(f"Pushes directly to protected/primary branch '{branch_name}'")
 
     if call.tool == "fs_manage":
         action = str(call.args.get("action", "")).lower()
@@ -74,7 +91,7 @@ def assess_tool_call(
             high_danger = True
             reasons.append("Writes inside protected Windows/Program Files location")
 
-    preview = build_write_edit_preview(call.tool, call.args, ctx)
+    preview = build_write_edit_preview(call.tool, call.args, ctx) or build_git_preview(call.tool, call.args, ctx)
 
     # Determine whether we prompt the user
     if high_danger:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -384,16 +386,85 @@ def _handle_command_action(
     return True
 
 
+def get_app_data_dir() -> Path:
+    """Return user-scoped runtime directory outside target git repos."""
+    override = os.environ.get("WIN_GEMINI_DATA_DIR")
+    if override and override.strip():
+        return Path(override).expanduser().resolve()
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app and local_app.strip():
+        return Path(local_app) / "win-gemini-cli"
+    return Path.home() / ".win-gemini-cli"
+
+
+def _find_install_source_dir(explicit: str | None = None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        return p if (p / "install.bat").is_file() else None
+    marker = get_app_data_dir() / "source_dir.txt"
+    if marker.is_file():
+        saved = Path(marker.read_text(encoding="utf-8").strip()).expanduser()
+        if (saved / "install.bat").is_file():
+            return saved
+    repo_guess = Path(__file__).resolve().parents[2]
+    if (repo_guess / "install.bat").is_file():
+        return repo_guess
+    return None
+
+
+def _is_running_from_uv_tool_env() -> bool:
+    norm = os.path.normcase(os.path.abspath(sys.prefix))
+    return f"{os.sep}uv{os.sep}tools{os.sep}win-gemini-cli" in norm
+
+
+def _run_self_update(source_arg: str | None) -> int:
+    source_dir = _find_install_source_dir(source_arg)
+    if source_dir is None:
+        console.print(
+            "[red]Could not locate install.bat source directory.[/red] "
+            "Run [bold]install.bat --update[/bold] from the cloned folder or pass [bold]--source <path>[/bold]."
+        )
+        return 1
+    installer = source_dir / "install.bat"
+    console.print(f"[cyan]Running update from:[/cyan] {source_dir.as_posix()}")
+
+    if not _is_running_from_uv_tool_env():
+        proc = subprocess.run(["cmd.exe", "/c", str(installer), "--update", "--no-pause"])
+        return proc.returncode
+
+    # On Windows, running gemini-cli.exe locks uv\tools\win-gemini-cli\Scripts.
+    # Pull git changes inline first, then hand off reinstall to a detached console after exit.
+    if (source_dir / ".git").exists():
+        pull = subprocess.run(["git", "-C", str(source_dir), "pull", "--ff-only"])
+        if pull.returncode != 0:
+            console.print("[red]git pull --ff-only failed. Resolve local changes first.[/red]")
+            return pull.returncode
+
+    cmd_body = f'timeout /t 1 /nobreak >nul & call "{installer}" --upgrade --no-pause || pause'
+    subprocess.Popen(
+        ["cmd.exe", "/c", "start", "Gemini-CLI Update", "cmd.exe", "/c", cmd_body],
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+    )
+    console.print(
+        "[green]Launched updater window so Windows unlocks gemini-cli.exe while refreshing the install.[/green]"
+    )
+    return 0
+
+
 def run_interactive_relay(args: argparse.Namespace) -> int:
+    if args.update:
+        return _run_self_update(args.source)
+
     start_cwd = Path(args.cwd).expanduser().resolve()
     if not start_cwd.is_dir():
         console.print(f"[red]Invalid --cwd directory: {start_cwd}[/red]")
         return 2
 
+    data_dir = get_app_data_dir()
     ctx = ExecutionContext(
         cwd=start_cwd,
-        captures_dir=start_cwd / ".relay_captures",
-        session_dir=start_cwd / ".relay_logs",
+        captures_dir=data_dir / "captures",
+        session_dir=data_dir / "logs",
     )
     mode = ApprovalMode(args.mode)
     tools = get_all_tools()
@@ -471,7 +542,7 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="win-gemini",
+        prog="gemini-cli",
         description="Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com).",
     )
     parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the Neon bootstrap prompt.")
@@ -490,6 +561,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--print-tools", action="store_true", help="Print available Windows tools and exit.")
     parser.add_argument("--print-prompt", action="store_true", help="Print the Turn-0 bootstrap prompt and exit.")
+    parser.add_argument("--update", action="store_true", help="Pull/reinstall latest gemini-cli via install.bat.")
+    parser.add_argument("--source", default=None, help="Optional source directory for --update.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 

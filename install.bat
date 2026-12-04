@@ -4,98 +4,160 @@ setlocal EnableExtensions
 :: Resolve project root without trailing backslash (prevents quote-escaping issues)
 set "PROJ_DIR=%~dp0"
 if "%PROJ_DIR:~-1%"=="\" set "PROJ_DIR=%PROJ_DIR:~0,-1%"
+set "DATA_DIR=%LOCALAPPDATA%\win-gemini-cli"
 
 set "DO_PAUSE=1"
 set "GLOBAL_INSTALL=1"
+set "DO_GIT_PULL=0"
+set "DO_UPGRADE=0"
+set "USE_EDITABLE=0"
+set "DO_UNINSTALL=0"
 
 :parse_args
 if "%~1"=="" goto args_done
 if /I "%~1"=="--no-pause" set "DO_PAUSE=0"
 if /I "%~1"=="--local-only" set "GLOBAL_INSTALL=0"
+if /I "%~1"=="--update" (
+    set "DO_GIT_PULL=1"
+    set "DO_UPGRADE=1"
+)
+if /I "%~1"=="--pull" set "DO_GIT_PULL=1"
+if /I "%~1"=="--upgrade" set "DO_UPGRADE=1"
+if /I "%~1"=="--editable" set "USE_EDITABLE=1"
+if /I "%~1"=="--uninstall" set "DO_UNINSTALL=1"
 if /I "%~1"=="-h" goto show_help
 if /I "%~1"=="--help" goto show_help
 shift
 goto parse_args
 
 :show_help
-echo Usage: install.bat [--local-only] [--no-pause]
+echo Usage: install.bat [options]
 echo.
-echo   --local-only   Only create the local .venv via uv sync ^(skip global win-gemini install^).
+echo   (default)      Install/reinstall gemini-cli + win-gemini globally and sync .venv.
+echo   --update       Run 'git pull --ff-only' (if repo has remote), upgrade deps, and reinstall.
+echo   --pull         Run 'git pull --ff-only' before reinstalling.
+echo   --upgrade      Allow dependency upgrades during sync/install.
+echo   --editable     Install global tool in editable mode pointing to this folder.
+echo   --local-only   Only sync local .venv ^(skip global PATH tool install^).
+echo   --uninstall    Remove global gemini-cli / win-gemini tool installation.
 echo   --no-pause     Exit without waiting for a keypress at the end.
 exit /b 0
 
 :args_done
 echo ============================================================
-echo   Win-Gemini Clipboard Relay - Windows Installer
+echo   Gemini-CLI ^(Win-Gemini Relay^) - Installer / Updater
 echo ============================================================
 echo Project directory: "%PROJ_DIR%"
 echo.
 
-:: 1. Ensure uv is installed (uv also manages Python 3.13 automatically)
+:: 1. Locate or install uv (also provisions Python 3.13+ automatically)
 set "UV_EXE="
 for /f "delims=" %%I in ('where uv 2^>nul') do (
     if not defined UV_EXE set "UV_EXE=%%I"
 )
+if not defined UV_EXE if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
+if not defined UV_EXE if exist "%LOCALAPPDATA%\uv\bin\uv.exe" set "UV_EXE=%LOCALAPPDATA%\uv\bin\uv.exe"
 
-if not defined UV_EXE (
-    if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
-)
-if not defined UV_EXE (
-    if exist "%LOCALAPPDATA%\uv\bin\uv.exe" set "UV_EXE=%LOCALAPPDATA%\uv\bin\uv.exe"
-)
+if defined UV_EXE goto uv_ready
 
+echo [Step] Installing uv package manager ^(also installs Python 3.13 if missing^)...
+powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+if errorlevel 1 (
+    echo ERROR: Failed to install uv automatically.
+    echo Install manually from https://docs.astral.sh/uv/getting-started/installation/
+    goto fail
+)
+set "PATH=%USERPROFILE%\.local\bin;%LOCALAPPDATA%\uv\bin;%PATH%"
+for /f "delims=" %%I in ('where uv 2^>nul') do (
+    if not defined UV_EXE set "UV_EXE=%%I"
+)
+if not defined UV_EXE if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
 if not defined UV_EXE (
-    echo [1/4] Installing uv package manager ^(also provisions Python 3.13 if missing^)...
-    powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-    if errorlevel 1 (
-        echo.
-        echo ERROR: Failed to install uv automatically.
-        echo Please install uv manually from https://docs.astral.sh/uv/getting-started/installation/
-        goto fail
-    )
-    set "PATH=%USERPROFILE%\.local\bin;%LOCALAPPDATA%\uv\bin;%PATH%"
-    for /f "delims=" %%I in ('where uv 2^>nul') do (
-        if not defined UV_EXE set "UV_EXE=%%I"
-    )
-    if not defined UV_EXE (
-        if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
-    )
-    if not defined UV_EXE (
-        echo ERROR: uv installed, but uv.exe was not found. Open a new terminal and re-run install.bat.
-        goto fail
-    )
-) else (
-    echo [1/4] Found uv: "%UV_EXE%"
+    echo ERROR: uv installed, but uv.exe was not found. Open a new terminal and re-run install.bat.
+    goto fail
 )
 
-:: 2. Sync local virtual environment (downloads Python 3.13 + dependencies if needed)
+:uv_ready
+echo [1/5] Found uv: "%UV_EXE%"
+
+:: Optional uninstall branch
+if not "%DO_UNINSTALL%"=="1" goto step_git_pull
+echo [Uninstall] Removing global win-gemini-cli tool...
+"%UV_EXE%" tool uninstall win-gemini-cli
+if errorlevel 1 goto fail
+echo Uninstalled successfully.
+if "%DO_PAUSE%"=="1" pause
+exit /b 0
+
+:: 2. Optional Git pull when --update or --pull is requested
+:step_git_pull
 echo.
-echo [2/4] Syncing Python environment and dependencies...
-"%UV_EXE%" sync --project "%PROJ_DIR%" --no-dev
+if not "%DO_GIT_PULL%"=="1" (
+    echo [2/5] Using local project files ^(pass --update to pull from Git remote first^).
+    goto step_sync
+)
+
+echo [2/5] Checking Git repository for updates...
+where git >nul 2>nul
+if errorlevel 1 (
+    echo   git not found on PATH; skipping git pull.
+    goto step_sync
+)
+if not exist "%PROJ_DIR%\.git" (
+    echo   Not a Git checkout; skipping git pull and reinstalling local source.
+    goto step_sync
+)
+git -C "%PROJ_DIR%" remote | findstr /r "." >nul 2>nul
+if errorlevel 1 (
+    echo   No Git remote configured; skipping git pull and reinstalling local source.
+    goto step_sync
+)
+git -C "%PROJ_DIR%" pull --ff-only
+if errorlevel 1 (
+    echo ERROR: git pull --ff-only failed ^(commit or stash local changes first^).
+    goto fail
+)
+
+:: 3. Sync local virtual environment
+:step_sync
+echo.
+echo [3/5] Syncing local environment ^(--no-dev^)...
+set "SYNC_FLAGS=--no-dev"
+if "%DO_UPGRADE%"=="1" set "SYNC_FLAGS=--no-dev --upgrade"
+"%UV_EXE%" sync --project "%PROJ_DIR%" %SYNC_FLAGS%
 if errorlevel 1 (
     echo ERROR: uv sync failed.
     goto fail
 )
 
-:: 3. Install win-gemini globally on the user PATH
-if "%GLOBAL_INSTALL%"=="1" (
-    echo.
-    echo [3/4] Installing global 'win-gemini' command...
-    "%UV_EXE%" tool install --force "%PROJ_DIR%"
-    if errorlevel 1 (
-        echo ERROR: Failed installing global win-gemini tool.
-        goto fail
-    )
-    "%UV_EXE%" tool update-shell >nul 2>nul
-) else (
-    echo.
-    echo [3/4] Skipped global install ^(--local-only^).
+:: 4. Install or refresh global gemini-cli + win-gemini on user PATH
+:step_global
+echo.
+if not "%GLOBAL_INSTALL%"=="1" (
+    echo [4/5] Skipped global install ^(--local-only^).
+    goto step_verify
 )
 
-:: 4. Verify installation
+echo [4/5] Installing/updating global commands ^(gemini-cli, win-gemini^)...
+set "TOOL_FLAGS=--force --reinstall-package win-gemini-cli"
+if "%DO_UPGRADE%"=="1" set "TOOL_FLAGS=--force --upgrade"
+if "%USE_EDITABLE%"=="1" set "TOOL_FLAGS=%TOOL_FLAGS% --editable"
+"%UV_EXE%" tool install %TOOL_FLAGS% "%PROJ_DIR%"
+if errorlevel 1 (
+    echo ERROR: Global tool install failed.
+    goto fail
+)
+"%UV_EXE%" tool update-shell >nul 2>nul
+
+:: Record source folder so `gemini-cli --update` works from anywhere later
+if not exist "%DATA_DIR%" mkdir "%DATA_DIR%" >nul 2>nul
+echo %PROJ_DIR%> "%DATA_DIR%\source_dir.txt"
+
+:: 5. Verify installation
+:step_verify
 echo.
-echo [4/4] Verifying installation...
-"%UV_EXE%" run --no-dev --project "%PROJ_DIR%" win-gemini --version
+echo [5/5] Verifying installation...
+"%UV_EXE%" run --no-dev --project "%PROJ_DIR%" gemini-cli --version
 if errorlevel 1 (
     echo ERROR: Verification failed.
     goto fail
@@ -103,13 +165,18 @@ if errorlevel 1 (
 
 echo.
 echo ============================================================
-echo   Installation complete!
+echo   Installation / Update Complete!
 echo ============================================================
 if "%GLOBAL_INSTALL%"=="1" (
-    echo - Open a NEW terminal and run:  win-gemini
-    echo - Or launch directly anytime:   "%PROJ_DIR%\win_gemini_cli.bat"
+    echo - Run from ANY folder/repo ^(new terminal if first install^):
+    echo     gemini-cli
+    echo - Future one-command update from anywhere:
+    echo     gemini-cli --update
+    echo - Or double-click anytime:
+    echo     "%PROJ_DIR%\install.bat"
 ) else (
-    echo - Launch directly from folder:  "%PROJ_DIR%\win_gemini_cli.bat"
+    echo - Launch directly from folder:
+    echo     "%PROJ_DIR%\win_gemini_cli.bat"
 )
 echo.
 if "%DO_PAUSE%"=="1" pause
