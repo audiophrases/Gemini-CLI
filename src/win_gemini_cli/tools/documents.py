@@ -19,7 +19,7 @@ from .common import fail, get_int, get_str, resolve_windows_path
 
 PREVIEW_EDGE = 2048
 _IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")
-_SOURCE_ARGS = {"path": "file path", "member": "exact ZIP member name (optional)"}
+_SOURCE_ARGS = {"path": "file path", "member": "optional exact ZIP member"}
 
 
 def _page_index(number: int, total: int) -> int:
@@ -135,15 +135,14 @@ DOCUMENT_TOOLS = [
         name="document_read",
         risk=RiskLevel.READ,
         description="Read embedded text from one PDF page or PowerPoint slide.",
-        parameters={**_SOURCE_ARGS, "page": "1-based page or slide (default 1)"},
+        parameters={**_SOURCE_ARGS, "page": "int=1 (1-based)"},
         handler=handle_document_read,
     ),
     ToolSpec(
         name="image_view",
         risk=RiskLevel.DESKTOP,
-        description="Share an image or rendered PDF page with Gemini for visual inspection. "
-                    "Also accepts images inside ZIP or PPTX files.",
-        parameters={**_SOURCE_ARGS, "page": "1-based PDF page (default 1)"},
+        description="Attach an image, a rendered PDF page, or an image inside a ZIP or PPTX.",
+        parameters={**_SOURCE_ARGS, "page": "int=1 (1-based PDF page)"},
         handler=handle_image_view,
     ),
 ]

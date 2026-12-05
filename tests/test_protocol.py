@@ -1,10 +1,12 @@
 """Tests for relay prompt generation, JSON extraction/repair, and tool result formatting."""
 
+import json
 from pathlib import Path
 
 from win_gemini_cli.models import ExecutionContext, ToolCall, ToolCallOutcome
 from win_gemini_cli.protocol import (
     PROTOCOL_VERSION,
+    USER_TASK_HEADER,
     build_bootstrap_prompt,
     format_parse_error,
     format_tool_results,
@@ -89,11 +91,31 @@ def test_parse_error_for_broken_relay_json():
     assert parsed.error is not None
 
 
+def test_bootstrap_without_task_lists_tools_and_has_a_valid_example(tmp_path: Path):
+    tools = get_all_tools()
+    prompt = build_bootstrap_prompt(tools, _ctx(tmp_path), task="  ")
+    assert prompt.endswith("Ask the user what they would like to do.")
+    assert "Gemini Neon" not in prompt
+    for spec in tools:
+        entry = next(line for line in prompt.splitlines() if line.startswith(f"- `{spec.name}("))
+        assert f"[{spec.risk.value}]" in entry
+        assert all(f"{param}: " in entry for param in spec.parameters)
+
+    for message in (prompt, format_parse_error("missing comma")):
+        example = message.split("```json\n", 1)[1].split("\n```", 1)[0]
+        assert json.loads(example)["protocol"] == PROTOCOL_VERSION
+        parsed = parse_relay_message(example)
+        assert parsed.tool_calls == [ToolCall(id="call_1", tool="fs_list", args={"path": "."})]
+
+
 def test_outbound_messages_are_never_retriggered(tmp_path: Path):
     ctx = _ctx(tmp_path)
     bootstrap = build_bootstrap_prompt(get_all_tools(), ctx, task="Check disk space")
-    assert "Check disk space" in bootstrap
+    assert bootstrap.endswith("## Task\nCheck disk space")
     assert parse_relay_message(bootstrap).kind == "ignored"
+
+    followup = f'{USER_TASK_HEADER}\nExplain this example: {{"tool_calls": [{{"tool": "fs_list"}}]}}'
+    assert parse_relay_message(followup).kind == "ignored"
 
     outcomes = [
         ToolCallOutcome(

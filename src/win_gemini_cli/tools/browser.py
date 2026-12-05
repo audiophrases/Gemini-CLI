@@ -10,10 +10,7 @@ from ..models import ExecutionContext, RiskLevel, ToolExecutionOutput, ToolSpec
 from ..protocol import BROWSER_ELEMENT_HEADER
 from .common import fail, get_bool, get_int, get_str
 
-_TAB_ID_HELP = (
-    "int tab id from browser_tabs (default: the active tab of the last-focused Chrome window, "
-    "which is usually this Gemini chat, so pass tab_id to inspect another page)"
-)
+_TAB_ID_HELP = "int=active tab of last-focused window"
 
 
 # ---------------------------------------------------------------------------- formatting
@@ -251,51 +248,42 @@ BROWSER_TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="browser_tabs",
         risk=RiskLevel.READ,
-        description="List open Chrome tabs (id, title, URL) via the Win-Gemini Bridge extension. Call this first to get a tab_id.",
-        parameters={"url_contains": "optional string filter on the URL"},
+        description="List Chrome tab IDs, titles and URLs. Use tab_id to target another tab.",
+        parameters={"url_contains": "optional URL substring"},
         handler=handle_browser_tabs,
     ),
     ToolSpec(
         name="browser_query",
         risk=RiskLevel.READ,
-        description=(
-            "Find elements in a Chrome tab by CSS selector. Returns each match's unique selector, text, "
-            "key attributes, role/name, box and visibility. Password and hidden-field values are redacted."
-        ),
+        description="Find elements by CSS selector with text, attributes, bounds and visibility. Sensitive fields are redacted.",
         parameters={
-            "selector": "CSS selector (required), e.g. 'button', 'form input', '[data-testid=submit]'",
+            "selector": "CSS selector",
             "tab_id": _TAB_ID_HELP,
-            "limit": "int 1-50 (default 20)",
-            "visible_only": "bool (default false)",
+            "limit": "int=20 (1-50)",
+            "visible_only": "bool=false",
         },
         handler=handle_browser_query,
     ),
     ToolSpec(
         name="browser_inspect",
         risk=RiskLevel.READ,
-        description=(
-            "Inspect one element in a Chrome tab in depth: all attributes, computed styles, accessibility "
-            "role/name, ancestors, children and sanitized outer HTML (scripts/secrets stripped)."
-        ),
+        description="Inspect one element's attributes, styles, role, ancestors, children and sanitized HTML.",
         parameters={
-            "selector": "CSS selector (required)",
-            "index": "int which match to inspect, 0-based (default 0)",
+            "selector": "CSS selector",
+            "index": "int=0 (match index)",
             "tab_id": _TAB_ID_HELP,
-            "styles": "optional array of CSS property names (default: layout, color and font basics)",
-            "max_html_chars": "int 200-20000 (default 3000)",
+            "styles": "optional CSS property list (default layout, color, font)",
+            "max_html_chars": "int=3000 (200-20000)",
         },
         handler=handle_browser_inspect,
     ),
     ToolSpec(
         name="browser_pick",
         risk=RiskLevel.READ,
-        description=(
-            "Ask the user to click an element in Chrome (picker overlay; it follows them if they switch tabs) "
-            "and return its full details. Use when the user says 'this button', 'that field', etc."
-        ),
+        description="Ask the user to click an element in Chrome and return its details.",
         parameters={
-            "tab_id": "optional int: bring this tab to the front first",
-            "timeout_sec": "int 10-300 (default 90)",
+            "tab_id": "optional int to focus first",
+            "timeout_sec": "int=90 (10-300)",
         },
         handler=handle_browser_pick,
     ),

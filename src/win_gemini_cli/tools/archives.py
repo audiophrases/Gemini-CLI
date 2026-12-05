@@ -59,10 +59,10 @@ ZIP_LIST = ToolSpec(
     risk=RiskLevel.READ,
     description="List ZIP or PPTX members with their uncompressed sizes.",
     parameters={
-        "path": "archive path",
-        "glob": "member name filter (default *)",
-        "offset": "0-based match offset",
-        "limit": "maximum entries (default 60)",
+        "path": "ZIP/PPTX path",
+        "glob": "glob='*'",
+        "offset": "int=0 (match index)",
+        "limit": "int=60 (max 200)",
     },
     handler=handle_zip_list,
 )

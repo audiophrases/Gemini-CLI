@@ -69,11 +69,11 @@ WEB_TOOLS: list[ToolSpec] = [
     ToolSpec(
         name="web_fetch",
         risk=RiskLevel.READ,
-        description="Fetch an http(s) URL (including localhost endpoints) and extract readable text or JSON.",
+        description="Fetch readable text or JSON from a URL, including localhost.",
         parameters={
-            "url": "string http/https URL (required)",
-            "timeout_sec": "int 1-60 (default 15)",
-            "max_chars": "int max output chars (default 9000)",
+            "url": "http(s) URL",
+            "timeout_sec": "int=15 (1-60)",
+            "max_chars": "int=9000",
         },
         handler=handle_web_fetch,
     ),

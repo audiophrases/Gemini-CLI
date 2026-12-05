@@ -32,6 +32,7 @@ from .bridge import (
 from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolSpec
 from .protocol import (
     PROTOCOL_VERSION,
+    USER_TASK_HEADER,
     build_bootstrap_prompt,
     format_parse_error,
     format_tool_results,
@@ -460,13 +461,7 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
 
 
 def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
-    return (
-        f"[USER TASK | {PROTOCOL_VERSION}]\n"
-        f"cwd: `{ctx.cwd.as_posix()}`\n\n"
-        f"{task.strip()}\n\n"
-        f'Remember: emit a fenced `json` block (`"protocol": "{PROTOCOL_VERSION}"`, `"tool_calls": [...]`) '
-        "using forward slashes `C:/...` to inspect or act on Windows."
-    )
+    return f"{USER_TASK_HEADER}\ncwd: `{ctx.cwd.as_posix()}`\n\n{task.strip()}"
 
 
 def _read_multiline_from_stdin() -> str:
@@ -569,7 +564,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
 
     if key == "b":
         _flush_keyboard_buffer()
-        task = input("Optional initial task for bootstrap (Enter to skip): ").strip()
+        task = input("First task (Enter to skip): ").strip()
         prompt = build_bootstrap_prompt(get_all_tools(), runner.ctx, task=task or None)
         _deliver(session, prompt, "the bootstrap prompt (new Neon chat)", new_chat=True)
         return True
@@ -851,10 +846,7 @@ def _run_relay_session(
 
     initial_task = args.task
     if initial_task is None and not args.no_clipboard_init and sys.stdin.isatty():
-        console.print(
-            "[bold]Step 1:[/bold] Enter your first task for Gemini Neon "
-            "(or press [bold]Enter[/bold] to send just the system prompt):"
-        )
+        console.print("Enter your first task, or press [bold]Enter[/bold] to add one later.")
         try:
             initial_task = input("> ").strip() or None
         except (EOFError, KeyboardInterrupt):
@@ -865,14 +857,10 @@ def _run_relay_session(
         _wait_for_autopilot(session)
         via = _deliver(session, bootstrap, "the bootstrap prompt (new Neon chat)", new_chat=True)
         if via == "gemini":
-            console.print(
-                "[bold]Step 2:[/bold] Neon works in the new Gemini tab. Its tool calls run here by themselves; "
-                r"\[write], \[exec] and \[desktop] calls wait for your approval in this window."
-            )
+            console.print("Tool calls and approval requests appear here.")
         elif via == "clipboard":
             console.print(
-                "[bold]Step 2:[/bold] Open the Gemini chat in Chrome and send the bootstrap if it is still pending.\n"
-                "[bold]Step 3:[/bold] When Neon replies with a JSON tool call, click [bold]Copy[/bold] in Chrome."
+                "Send the prompt in Gemini if it is still pending. Click [bold]Copy[/bold] on each JSON tool call."
             )
             if autopilot.enabled:
                 console.print(
