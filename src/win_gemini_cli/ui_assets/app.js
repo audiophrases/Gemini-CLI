@@ -2,7 +2,8 @@
 
 const $ = id => document.getElementById(id);
 const svgNS = "http://www.w3.org/2000/svg";
-const state = { repo: null, view: "tree", selected: null, busy: false, pendingFiles: [], push: null };
+const state = { repo: null, view: "tree", sourceView: "tree", selected: null, busy: false, pendingFiles: [], push: null, discard: null };
+const chat = { available: null, rev: 0, entries: new Map(), nodes: new Map(), status: {}, seen: 0, sending: false, timer: 0, polling: false };
 let diffRequest = 0, refreshRequest = 0;
 let diffLayout = "unified", currentPatch = "";
 
@@ -36,11 +37,13 @@ async function request(path, options) {
   return data;
 }
 
-function postAction(action, data = {}) {
-  return request("/api/action", {method: "POST",
+function post(path, data) {
+  return request(path, {method: "POST",
     headers: {"Content-Type": "application/json", "X-Workspace-Request": "1"},
-    body: JSON.stringify({action, ...data})});
+    body: JSON.stringify(data)});
 }
+
+const postAction = (action, data = {}) => post("/api/action", {action, ...data});
 
 const statusNames = {M:"Modified", A:"Added", D:"Deleted", T:"Type changed", U:"Conflict", "?":"Untracked"};
 const scopeNames = {working:"Working tree", staged:"Staged changes", history:"Commit"};
@@ -48,7 +51,7 @@ const same = (a, b) => a && b && a.scope === b.scope && a.path === b.path;
 
 function entries() {
   const repo = state.repo;
-  if (state.view === "history") {
+  if (state.sourceView === "history") {
     return repo.history.map(c => ({scope:"history", path:c.id, title:c.subject, detail:c.short + " · " + c.author, commit:c}));
   }
   const result = [];
@@ -63,19 +66,39 @@ function entries() {
 }
 
 function controls() {
-  const repo = state.repo;
+  const repo = state.repo, busy = state.busy;
   const conflicts = repo?.files.some(f => f.work === "U");
-  $("commit").disabled = !repo || state.busy || conflicts || !repo.files.some(f => f.index !== ".") || !$("message").value.trim();
+  $("commit").disabled = !repo || busy || conflicts || !repo.files.some(f => f.index !== ".") || !$("message").value.trim();
   $("commit").title = conflicts ? "Resolve conflicts and stage the resolved files first." : "Commit the staged files";
-  $("message").readOnly = state.busy;
-  $("push-open").disabled = !repo?.target || repo.head === "(initial)" || state.busy || (!!repo.upstream && repo.ahead === 0);
+  $("message").readOnly = busy;
+  $("push-open").disabled = !repo?.target || repo.head === "(initial)" || busy || (!!repo.upstream && repo.ahead === 0);
   $("push-open").title = repo?.target ? "Review push to " + repo.target.remote + "/" + repo.target.branch : "No push destination for this branch";
-  $("refresh").disabled = state.busy;
-  $("upload-open").disabled = !repo || state.busy;
-  $("upload-submit").disabled = !state.pendingFiles.length || state.busy;
-  $("picker").disabled = state.busy;
-  $("push-submit").disabled = state.busy;
-  for (const btn of document.querySelectorAll(".stage-btn")) btn.disabled = state.busy;
+  $("pull").disabled = !repo?.upstream || busy;
+  $("pull").title = repo?.upstream ? "Fetch and fast-forward from " + repo.upstream : "This branch has no upstream to pull from";
+  $("fetch").disabled = !repo || busy;
+  $("fetch").title = "Update remote branches without changing your files";
+  $("branch-open").disabled = !repo || busy;
+  $("branch-create").disabled = busy || !$("branch-name").value.trim();
+  $("discard-submit").disabled = busy;
+  $("refresh").disabled = busy;
+  $("upload-open").disabled = !repo || busy;
+  $("upload-submit").disabled = !state.pendingFiles.length || busy;
+  $("picker").disabled = busy;
+  $("push-submit").disabled = busy;
+  for (const btn of document.querySelectorAll(".stage-btn, .group-action, #branch-list button")) btn.disabled = busy;
+  $("chat-send").disabled = !chat.available || chat.sending || !$("chat-input").value.trim();
+  $("chat-new").disabled = !chat.available || chat.sending;
+  $("chat-input").disabled = !chat.available;
+}
+
+function rowButton(name, title, className, onclick) {
+  const button = node("button", "stage-btn " + className);
+  button.append(icon(name));
+  button.title = title;
+  button.setAttribute("aria-label", title);
+  button.disabled = state.busy;
+  button.onclick = onclick;
+  return button;
 }
 
 function renderRow(entry) {
@@ -97,13 +120,12 @@ function renderRow(entry) {
   row.append(item);
   if (!entry.commit) {
     const stage = entry.scope === "working";
-    const button = node("button", "stage-btn");
-    button.append(icon(stage ? "plus" : "minus"));
-    button.title = (stage ? "Stage " : "Unstage ") + entry.path;
-    button.setAttribute("aria-label", button.title);
-    button.disabled = state.busy;
-    button.onclick = () => mutate(() => postAction(stage ? "stage" : "unstage", {path:entry.path}));
-    row.append(button);
+    if (stage && entry.status !== "U") {
+      const untracked = entry.status === "?";
+      row.append(rowButton("undo", (untracked ? "Delete " : "Discard changes to ") + entry.path, "discard-btn", () => openDiscard(entry)));
+    }
+    row.append(rowButton(stage ? "plus" : "minus", (stage ? "Stage " : "Unstage ") + entry.path, "",
+      () => mutate(() => postAction(stage ? "stage" : "unstage", {path:entry.path}))));
   }
   return row;
 }
@@ -111,43 +133,74 @@ function renderRow(entry) {
 function renderList() {
   const all = entries(), needle = $("filter").value.trim().toLowerCase();
   const matches = all.filter(e => (e.path + " " + e.title + " " + e.detail).toLowerCase().includes(needle));
+  const conflicts = state.repo.files.some(f => f.work === "U");
   const content = document.createDocumentFragment();
-  function group(label, rows, empty) {
+  function group(label, rows, empty, action) {
     const heading = node("div", "group-name", label);
     heading.append(node("span", "count", String(rows.length)));
+    if (action && !conflicts && all.some(e => e.scope === action.scope)) {
+      const button = node("button", "group-action", action.label);
+      button.title = action.title;
+      button.disabled = state.busy;
+      button.onclick = () => mutate(() => postAction(action.name));
+      heading.append(button);
+    }
     content.append(heading);
     if (rows.length) content.append(...rows.map(renderRow));
     else content.append(node("p", "empty-list", needle ? "No matches." : empty));
   }
-  if (state.view === "history") group("Recent commits", matches, "No commits yet.");
+  if (state.sourceView === "history") group("Recent commits", matches, "No commits yet.");
   else {
-    group("Unstaged", matches.filter(e => e.scope === "working"), "No unstaged changes.");
-    group("Staged", matches.filter(e => e.scope === "staged"), "No staged files.");
+    group("Unstaged", matches.filter(e => e.scope === "working"), "No unstaged changes.",
+      {scope:"working", name:"stage_all", label:"Stage all", title:"Stage every unstaged change, including new files"});
+    group("Staged", matches.filter(e => e.scope === "staged"), "No staged files.",
+      {scope:"staged", name:"unstage_all", label:"Unstage all", title:"Move every staged change back to the working tree"});
   }
   $("list").replaceChildren(content);
 }
 
 function render() {
-  const r = state.repo, history = state.view === "history";
+  const r = state.repo, view = state.view, history = state.sourceView === "history";
   $("repo-name").textContent = r.name; $("repo-name").title = r.root;
   $("branch").textContent = r.branch; $("tracking").textContent = r.upstream ? "Tracking " + r.upstream : "No upstream";
   $("working-count").textContent = r.files.filter(f => f.work !== ".").length;
   $("staged-count").textContent = r.files.filter(f => f.index !== ".").length;
-  $("ahead-count").textContent = r.upstream ? r.ahead : "—";
-  $("ahead-count").title = r.upstream ? r.behind + " commits behind upstream (last fetched)" : "No tracking branch";
+  $("ahead-count").textContent = r.upstream ? r.ahead + " / " + r.behind : "—";
+  $("ahead-count").title = r.upstream ? "Compared with " + r.upstream + " as of the last fetch" : "No tracking branch";
   $("nav-count").textContent = r.files.length;
-  $("page-title").textContent = history ? "Commit history" : "Source control";
+  $("page-title").textContent = view === "chat" ? "Chat" : history ? "Commit history" : "Source control";
   $("list-title").textContent = history ? "History" : "Changes";
   $("list-icon").replaceChildren(icon(history ? "history" : "layers"));
   $("commit-form").hidden = history;
   $("filter").placeholder = history ? "Filter commits…" : "Filter files…";
-  for (const [id, active] of [["nav-tree", !history], ["nav-history", history]]) {
-    $(id).classList.toggle("active", active);
-    $(id).setAttribute("aria-current", active ? "page" : "false");
-  }
+  document.body.classList.remove("no-git");
+  showView();
+  if (view === "chat") return;
   const all = entries();
   state.selected = all.find(e => same(e, state.selected)) || all.find(e => e.path === state.selected?.path) || all[0] || null;
   renderList(); controls(); loadDiff();
+}
+
+function showView() {
+  const view = state.view;
+  $("source-view").hidden = view === "chat";
+  $("chat-view").hidden = view !== "chat";
+  for (const [id, active] of [["nav-tree", view === "tree"], ["nav-history", view === "history"], ["nav-chat", view === "chat"]]) {
+    $(id).classList.toggle("active", active);
+    $(id).setAttribute("aria-current", active ? "page" : "false");
+  }
+  controls();
+}
+
+// Outside a Git repository the relay still runs, so the page offers its chat only.
+function renderFolder() {
+  const f = state.folder;
+  document.body.classList.add("no-git");
+  state.view = "chat";
+  $("repo-name").textContent = f.name; $("repo-name").title = f.root;
+  $("page-title").textContent = "Chat";
+  $("tracking").textContent = f.error + " Source control is off.";
+  showView();
 }
 
 function emptyDiff(title, description = "") {
@@ -219,7 +272,7 @@ async function loadDiff() {
   $("diff-title").textContent = selected ? (selected.commit ? selected.commit.subject : selected.path) : "No selection";
   $("scope-label").textContent = selected ? scopeNames[selected.scope] : "No changes selected";
   if (!selected) {
-    if (state.view === "history") emptyDiff("No commits yet", "Stage a file and create the first commit.");
+    if (state.sourceView === "history") emptyDiff("No commits yet", "Stage a file and create the first commit.");
     else emptyDiff("Working tree is clean", "Open commit history to review earlier changes.");
     return;
   }
@@ -237,7 +290,9 @@ async function refresh() {
   const token = ++refreshRequest;
   try {
     const result = await request("/api/state");
-    if (token === refreshRequest) { state.repo = result; render(); }
+    if (token !== refreshRequest) return;
+    if (result.git === false) { state.repo = null; state.folder = result; renderFolder(); }
+    else { state.repo = result; state.folder = null; render(); }
   } catch (e) {
     if (token === refreshRequest) { notice(e.message, true); controls(); }
   }
@@ -258,10 +313,15 @@ async function mutate(fn, onSuccess) {
 
 function switchView(view) {
   if (!state.repo || state.view === view) return;
-  state.view = view; state.selected = null; $("filter").value = ""; render();
+  state.view = view;
+  if (view !== "chat" && view !== state.sourceView) {
+    state.sourceView = view; state.selected = null; $("filter").value = "";
+  }
+  render();
+  if (view === "chat") { renderChat(true); pollChat(); $("chat-input").focus(); }
 }
 function showPanel(name) {
-  for (const id of ["upload", "push", "help"]) $(id + "-panel").hidden = id !== name;
+  for (const id of ["upload", "push", "help", "branch", "discard"]) $(id + "-panel").hidden = id !== name;
   $("dialog-error").hidden = true;
   if (!$("dialog").open) $("dialog").showModal();
 }
@@ -274,8 +334,183 @@ function openUpload(files = []) {
   $("picker").value = ""; setUploads(files); showPanel("upload");
 }
 
+function openBranches() {
+  const r = state.repo;
+  if (!r || state.busy) return;
+  const buttons = r.branches.map(name => {
+    const current = name === r.branch;
+    const button = node("button");
+    button.append(current ? icon("check") : node("span", "spacer"), node("span", "", name));
+    button.setAttribute("aria-current", String(current));
+    button.title = current ? "Current branch" : "Switch to " + name;
+    button.onclick = () => { if (!current) mutate(() => postAction("switch", {branch:name}), () => $("dialog").close()); };
+    return button;
+  });
+  $("branch-list").replaceChildren(...(buttons.length ? buttons : [node("p", "empty-list", "No branches have commits yet.")]));
+  $("branch-name").value = "";
+  showPanel("branch"); controls();
+  $("branch-name").focus();
+}
+
+function openDiscard(entry) {
+  const untracked = entry.status === "?";
+  state.discard = {path:entry.path, status:entry.status};
+  $("discard-title").textContent = untracked ? "Delete untracked file" : "Discard changes";
+  $("discard-detail").textContent = untracked
+    ? entry.path + " is not tracked by Git, so deleting it cannot be undone."
+    : "Restore " + entry.path + " to its staged or last committed version? Your unstaged edits to it are lost.";
+  $("discard-label").textContent = untracked ? "Delete file" : "Discard changes";
+  showPanel("discard");
+}
+
+// ------------------------------------------------------------------ chat
+
+const userStates = {queued:"Waiting for the terminal…", browser:"Sent to the chat", clipboard:"Copied. Paste it into your chat.", failed:"Not delivered. Copy it from the terminal."};
+const resultStates = {browser:"Results sent to the chat", clipboard:"Results copied. Paste them into your chat.", failed:"Results not delivered. Copy them from the terminal."};
+
+function clock(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+}
+
+function chatEntry(e) {
+  const meta = [clock(e.time)];
+  if (e.role === "notice" || (e.role === "user" && e.new_chat && !e.text)) {
+    const text = e.role === "notice" ? e.text : "Started a new relay chat. " + (userStates[e.state] || "");
+    return node("div", "msg notice", text);
+  }
+  const wrap = node("div", "msg " + e.role);
+  const body = node("div", "msg-body");
+  if (e.role === "tool") {
+    const calls = e.calls || [], running = e.state === "running";
+    const head = node("div", "tool-head");
+    head.append(icon("tool"), node("span", "", running ? "Running tools…" : "Ran " + calls.length + (calls.length === 1 ? " tool" : " tools")));
+    body.append(head);
+    if (e.text) body.append(node("p", "tool-thought", e.text));
+    const list = node("ul", "tool-calls");
+    for (const call of calls) {
+      const status = call.status || "running";
+      const item = node("li");
+      item.title = call.tool + " " + call.args;
+      item.append(node("span", "tool-status " + status, status === "running" ? "…" : status.toUpperCase()),
+                  node("strong", "", call.tool), node("span", "args", call.args));
+      if (call.ms !== undefined) item.append(node("span", "tool-time", call.ms + " ms"));
+      list.append(item);
+    }
+    body.append(list);
+    if (e.delivery) meta.push(resultStates[e.delivery] || "");
+  } else {
+    body.textContent = e.text;
+    if (e.role === "user") {
+      if (e.new_chat) meta.push("New chat");
+      meta.push(userStates[e.state] || "");
+      wrap.classList.toggle("failed", e.state === "failed");
+    } else {
+      meta.unshift(e.final ? "Final answer" : "Assistant");
+      wrap.classList.toggle("final", Boolean(e.final));
+    }
+  }
+  if (e.truncated) meta.push("Shortened here. The terminal has the full text.");
+  wrap.append(body, node("div", "msg-meta", meta.filter(Boolean).join(" · ")));
+  return wrap;
+}
+
+function chatPlaceholder() {
+  const box = node("div", "chat-empty");
+  if (chat.available === false) {
+    box.append(icon("chat"), node("strong", "", "Chat needs a relay session"),
+      node("p", "", "Run web-ai-cli, for example with --gemini or --chat-url, then press W in the terminal to open this page with chat."));
+  } else {
+    box.append(icon("chat"), node("strong", "", "Ask the assistant for something"),
+      node("p", "", "Messages go to your relay chat like the T command. Tool calls still need approval in the terminal."));
+  }
+  return box;
+}
+
+function renderChat(changed = []) {
+  const log = $("chat-log");
+  const nearBottom = changed === true || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  for (const e of Array.isArray(changed) ? changed : []) {
+    const element = chatEntry(e), previous = chat.nodes.get(e.id);
+    if (previous) previous.replaceWith(element); else log.append(element);
+    chat.nodes.set(e.id, element);
+  }
+  while (chat.nodes.size > 300) {
+    const [id, element] = chat.nodes.entries().next().value;
+    element.remove(); chat.nodes.delete(id); chat.entries.delete(id);
+  }
+  const placeholder = log.querySelector(".chat-empty");
+  if (!chat.nodes.size && !placeholder) log.replaceChildren(chatPlaceholder());
+  else if (chat.nodes.size && placeholder) placeholder.remove();
+  else if (placeholder && changed === true) placeholder.replaceWith(chatPlaceholder());
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+
+  const status = chat.status || {};
+  $("chat-delivery").textContent = status.label || "";
+  $("chat-delivery").title = status.label || "";
+  $("chat-delivery").className = "chat-delivery " + (status.delivery || "");
+  $("chat-delivery").hidden = !chat.available || !status.label;
+  const last = Math.max(0, ...chat.entries.keys());
+  if (state.view === "chat" && !document.hidden) chat.seen = Math.max(chat.seen, last);
+  const unread = [...chat.entries.values()].filter(e => e.id > chat.seen && e.role === "assistant").length;
+  $("chat-unread").textContent = String(unread);
+  $("chat-unread").hidden = !unread;
+  controls();
+}
+
+async function pollChat() {
+  clearTimeout(chat.timer);
+  if (chat.polling) return;
+  chat.polling = true;
+  let again = true;
+  try {
+    const data = await request("/api/chat?since=" + chat.rev);
+    const wasAvailable = chat.available;
+    chat.available = data.available;
+    if (!data.available) {
+      again = false;
+      if (wasAvailable !== false) renderChat(true);
+      return;
+    }
+    if (data.rev < chat.rev) {  // a different relay session: start over
+      chat.rev = 0; chat.loaded = false; chat.entries.clear(); chat.nodes.clear(); $("chat-log").replaceChildren();
+      return;
+    }
+    chat.rev = data.rev; chat.status = data.status;
+    for (const e of data.entries) chat.entries.set(e.id, e);
+    if (!chat.loaded) chat.seen = Math.max(0, ...chat.entries.keys());  // history from before this page opened is not new
+    chat.loaded = true;
+    renderChat(data.entries);
+  } catch (e) {
+    chat.status = {delivery:"offline", label:"Cannot reach the relay session. Is the terminal still open?"};
+    renderChat();
+  } finally {
+    chat.polling = false;
+    if (again) chat.timer = setTimeout(pollChat, state.view === "chat" && !document.hidden ? 1200 : 5000);
+  }
+}
+
+async function sendChat(newChat = false) {
+  const text = $("chat-input").value.trim();
+  if (chat.sending || !chat.available || (!text && !newChat)) return;
+  chat.sending = true; controls(); notice();
+  try {
+    await post("/api/chat", {text, new_chat:newChat});
+    $("chat-input").value = "";
+  } catch (e) { notice(e.message, true); }
+  finally {
+    chat.sending = false; controls();
+    const log = $("chat-log");
+    log.scrollTop = log.scrollHeight;
+    await pollChat();
+    $("chat-input").focus();
+  }
+}
+
+// ------------------------------------------------------------------ events
+
 $("nav-tree").onclick = () => switchView("tree");
 $("nav-history").onclick = () => switchView("history");
+$("nav-chat").onclick = () => switchView("chat");
 $("refresh").onclick = () => { notice(); refresh(); };
 $("filter").oninput = () => { if (state.repo) renderList(); };
 $("message").oninput = controls;
@@ -283,6 +518,8 @@ $("commit-form").onsubmit = e => {
   e.preventDefault();
   if (!$("commit").disabled) mutate(() => postAction("commit", {message:$("message").value, indexVersion:state.repo.indexVersion}), () => { $("message").value = ""; });
 };
+$("fetch").onclick = () => mutate(() => postAction("fetch"));
+$("pull").onclick = () => mutate(() => postAction("pull", {branch:state.repo.branch}));
 $("push-open").onclick = () => {
   const r = state.repo;
   if (!r.target) return;
@@ -291,6 +528,19 @@ $("push-open").onclick = () => {
   showPanel("push");
 };
 $("push-submit").onclick = () => mutate(() => postAction("push", state.push), () => $("dialog").close());
+$("branch-open").onclick = openBranches;
+$("branch-name").oninput = controls;
+$("branch-form").onsubmit = e => {
+  e.preventDefault();
+  if (!$("branch-create").disabled) mutate(() => postAction("create_branch", {branch:$("branch-name").value}), () => $("dialog").close());
+};
+$("discard-submit").onclick = () => mutate(() => postAction("discard", state.discard), () => $("dialog").close());
+$("chat-input").oninput = controls;
+$("chat-input").onkeydown = e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
+};
+$("chat-form").onsubmit = e => { e.preventDefault(); sendChat(); };
+$("chat-new").onclick = () => sendChat(true);
 $("upload-open").onclick = () => openUpload();
 $("picker").onchange = e => setUploads(e.target.files);
 $("upload-submit").onclick = () => mutate(async () => {
@@ -326,8 +576,12 @@ window.addEventListener("keydown", e => {
   if ($("dialog").open) return;
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && e.target === $("message")) { e.preventDefault(); $("commit-form").requestSubmit(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
-  if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
+  if (e.key === "/") { e.preventDefault(); (state.view === "chat" ? $("chat-input") : $("filter")).focus(); }
+  if (e.key.toLowerCase() === "b") { e.preventDefault(); openBranches(); }
   if (e.key.toLowerCase() === "r" && !state.busy) refresh();
 });
-window.addEventListener("focus", () => { if (!state.busy && !$("dialog").open) refresh(); });
-controls(); refresh();
+window.addEventListener("focus", () => {
+  if (!state.busy && !$("dialog").open) refresh();
+  if (chat.available) pollChat();
+});
+controls(); refresh(); pollChat();

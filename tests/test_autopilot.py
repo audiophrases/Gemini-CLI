@@ -368,6 +368,49 @@ def test_user_commands_go_through_gemini(tmp_path: Path, clipboard_spy: list[str
     assert len(clipboard_spy) == 1  # autopilot off: back to copy and paste
 
 
+def test_web_ui_chat_records_the_conversation_and_delivers_messages(tmp_path: Path, clipboard_spy: list[str]):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    assert session.chat_log.snapshot()["status"] == {"delivery": "browser", "label": "Messages are typed into Gemini."}
+
+    task = session.chat_log.submit("read hello.txt")
+    cli._deliver_web_messages(session)
+    assert bridge.sent[-1]["text"].startswith("[USER TASK | win-gemini-relay/v1]")
+    assert bridge.sent[-1]["text"].endswith("read hello.txt")
+    cli._handle_chat_reply(session, _reply("Let me look.", CALL_JSON))
+    cli._handle_chat_reply(session, _reply("It says win-gemini-ok."))
+    session.chat_log.submit("", new_chat=True)
+    cli._deliver_web_messages(session)
+    assert bridge.sent[-1].get("new_chat") is True
+    cli._deliver_web_messages(session)
+    assert len(bridge.sent) == 3  # task, tool result, new chat: each queued message goes once
+
+    entries = session.chat_log.snapshot()["entries"]
+    user, tool, answer, new_chat = entries
+    assert (user["id"], user["state"]) == (task, "browser")
+    assert tool["role"] == "tool" and tool["state"] == "done" and tool["delivery"] == "browser"
+    assert tool["text"] == "Read it" and tool["calls"][0]["tool"] == "fs_read" and tool["calls"][0]["status"] == "ok"
+    assert answer["role"] == "assistant" and answer["text"] == "It says win-gemini-ok."
+    assert new_chat["new_chat"] and new_chat["state"] == "browser"
+
+    session.autopilot.enabled = False
+    assert session.chat_log.snapshot()["status"]["delivery"] == "clipboard"
+    session.chat_log.submit("now by clipboard")
+    cli._deliver_web_messages(session)
+    assert clipboard_spy[-1].endswith("now by clipboard")
+    assert session.chat_log.snapshot()["entries"][-1]["state"] == "clipboard"
+
+
+def test_terminal_approvals_are_announced_in_the_web_ui_chat(tmp_path, clipboard_spy, monkeypatch):
+    session = _session(tmp_path, FakeNeonBridge())
+    monkeypatch.setattr(cli, "_prompt_confirmation", lambda *_: "no")
+    call = json.dumps({"tool_calls": [{"tool": "fs_write", "args": {"path": "x.txt", "content": "x"}}]})
+    cli._handle_chat_reply(session, _reply(code=call))
+    tool, approval = session.chat_log.snapshot()["entries"]
+    assert approval["role"] == "notice" and "fs_write in the terminal" in approval["text"]
+    assert tool["calls"][0]["status"] == "denied"
+
+
 def test_manual_mode_main_keeps_the_clipboard_relay(tmp_path: Path, clipboard_spy: list[str], monkeypatch):
     monkeypatch.setenv("WIN_GEMINI_DATA_DIR", str(tmp_path / "appdata"))
     (tmp_path / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")

@@ -72,6 +72,10 @@ class Workspace:
         return [dict(zip(keys, values[i:i + len(keys)], strict=True))
                 for i in range(0, len(values), len(keys))]
 
+    def branches(self) -> list[str]:
+        refs = git(self.root, "for-each-ref", "--sort=-committerdate", "--count=200", "--format=%(refname)", "refs/heads/")
+        return [ref.removeprefix("refs/heads/") for ref in refs.splitlines()]
+
     def _entry(self, path: str) -> dict:
         for entry in self.status()["files"]:
             if entry["path"] == path:
@@ -120,6 +124,83 @@ class Workspace:
             else:
                 raise ValueError("This change has already moved. Refresh the workspace.")
             return "File staged." if action == "stage" else "File unstaged."
+        if action in ("stage_all", "unstage_all"):
+            state = self.status()
+            if any(f["work"] == "U" for f in state["files"]):
+                raise ValueError("Resolve each conflict and stage the resolved files one at a time.")
+            if action == "stage_all":
+                if not any(f["work"] != "." for f in state["files"]):
+                    raise ValueError("There are no unstaged changes.")
+                git(self.root, "add", "-A", "--", ".")
+                return "All changes staged."
+            if not any(f["index"] != "." for f in state["files"]):
+                raise ValueError("Nothing is staged.")
+            if state["head"] == "(initial)":
+                git(self.root, "rm", "--cached", "-r", "-f", "-q", "--", ".")
+            else:
+                git(self.root, "restore", "--staged", "--", ".")
+            return "All changes unstaged."
+        if action == "discard":
+            path = data.get("path")
+            entry = self._entry(path)
+            if entry["work"] == "U":
+                raise ValueError("Resolve the conflict in your editor instead of discarding it.")
+            if entry["work"] == "." or entry["work"] != data.get("status"):
+                raise ValueError("This change has moved since you reviewed it. Refresh the workspace.")
+            if entry["work"] == "?":
+                git(self.root, "clean", "-f", "-q", "--", path)
+                return f"Deleted {path}."
+            git(self.root, "restore", "--worktree", "--", path)
+            return f"Discarded changes to {path}."
+        if action == "fetch":
+            target = self.status()["target"]
+            if not git(self.root, "remote").strip():
+                raise ValueError("This repository has no remote to fetch from.")
+            git(self.root, "fetch", "--prune", *(["--", target["remote"]] if target else ["--all"]), timeout=90)
+            return f"Fetched {target['remote']}." if target else "Fetched all remotes."
+        if action == "pull":
+            state = self.status()
+            if state["branch"] != data.get("branch"):
+                raise ValueError("The branch changed. Refresh before pulling.")
+            if not state["upstream"]:
+                raise ValueError("This branch has no upstream yet. Push it once to set one.")
+            if any(f["work"] == "U" for f in state["files"]):
+                raise ValueError("Resolve the current conflicts before pulling.")
+            if state["target"]:
+                git(self.root, "fetch", "--prune", "--", state["target"]["remote"], timeout=90)
+            ahead, behind = map(int, git(self.root, "rev-list", "--left-right", "--count",
+                                         "HEAD...@{upstream}", "--").split())
+            if not behind:
+                return f"Already up to date with {state['upstream']}."
+            if ahead:
+                raise ValueError(f"This branch and {state['upstream']} have both changed ({ahead} local, {behind} "
+                                 "remote commits). Merge or rebase them in a terminal, then refresh.")
+            git(self.root, "merge", "--ff-only", "@{upstream}", timeout=90)
+            return f"Pulled {behind} commit{'s' if behind != 1 else ''} from {state['upstream']}."
+        if action == "switch":
+            name = data.get("branch")
+            if not isinstance(name, str) or not name:
+                raise ValueError("Choose a branch.")
+            try:
+                git(self.root, "rev-parse", "--verify", "--quiet", "refs/heads/" + name)
+            except ValueError:
+                raise ValueError(f"There is no local branch named {name}.") from None
+            if name == self.status()["branch"]:
+                raise ValueError(f"Already on {name}.")
+            git(self.root, "switch", "--", name)
+            return f"Switched to {name}."
+        if action == "create_branch":
+            name = data.get("branch")
+            name = name.strip() if isinstance(name, str) else ""
+            try:
+                # --branch also expands @{-1} and similar; only accept a name that is already in its final form.
+                valid = git(self.root, "check-ref-format", "--branch", name).strip() == name
+            except ValueError:
+                valid = False
+            if not name or not valid:
+                raise ValueError("Enter a valid branch name, such as feature/login-form.")
+            git(self.root, "switch", "-c", name)
+            return f"Created and switched to {name}."
         if action == "commit":
             message = data.get("message")
             if not isinstance(message, str) or not message.strip():

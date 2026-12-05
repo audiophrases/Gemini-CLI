@@ -11,7 +11,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -32,6 +32,7 @@ from .bridge import (
     BrowserBridge,
     extension_origin,
 )
+from .chat_log import ChatLog
 from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolSpec
 from .protocol import (
     PROTOCOL_VERSION,
@@ -45,8 +46,7 @@ from .runner import RelayRunner
 from .safety import SafetyAssessment
 from .tools import get_all_tools
 from .tools.browser import format_picked_element_message
-from .web_ui import WorkspaceServer, run_workspace
-from .workspace import Workspace
+from .web_ui import WorkspaceServer, folder_root, run_workspace
 
 if sys.platform == "win32":
     import msvcrt
@@ -146,7 +146,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             r"[bold]\[a][/bold] approval mode  "
             r"[bold]\[c][/bold] change cwd  "
             r"[bold]\[s][/bold] tools/stats  "
-            r"[bold]\[w][/bold] source control  "
+            r"[bold]\[w][/bold] web UI  "
             r"[bold]\[h][/bold] help  "
             r"[bold]\[q][/bold] quit"
         )
@@ -164,7 +164,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             "[bold]a[/bold] mode, "
             "[bold]c[/bold] cwd, "
             "[bold]s[/bold] stats, "
-            "[bold]w[/bold] source control, "
+            "[bold]w[/bold] web UI, "
             "[bold]q[/bold] quit"
         )
 
@@ -290,12 +290,42 @@ class RelaySession:
     held_outbound: tuple[str, str, tuple[Path, ...]] | None = None
     told_autopilot_off: bool = False
     workspace_ui: WorkspaceServer | None = None
+    ui_port: int = 0
+    # The conversation as the web UI's chat view shows it, and the messages typed there.
+    chat_log: ChatLog = field(default_factory=ChatLog)
+
+    def __post_init__(self) -> None:
+        self.chat_log.describe = lambda: _chat_status(self)
 
     def close_workspace(self) -> None:
         if self.workspace_ui is not None:
             self.workspace_ui.shutdown()
             self.workspace_ui.server_close()
             self.workspace_ui = None
+
+
+def _open_web_ui(session: RelaySession, *, open_browser: bool = True) -> None:
+    """Serve the web UI for the current folder, reusing the running server when the folder has not changed.
+
+    A server for another folder is replaced on the same port, so a page that is already open keeps working.
+    """
+    cwd = session.runner.ctx.cwd
+    ui = session.workspace_ui
+    try:
+        if ui is None or ui.root != folder_root(cwd):
+            port = ui.server_port if ui is not None else session.ui_port
+            session.close_workspace()
+            ui = session.workspace_ui = WorkspaceServer(cwd, port, chat=session.chat_log)
+            threading.Thread(target=ui.serve_forever, name="web-ui", daemon=True).start()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        console.print(f"[red]Could not start the web UI: {escape(str(exc))}[/red]")
+        return
+    if ui.workspace is None:
+        console.print(f"[bold]Web UI (chat):[/bold] {ui.url} [dim]{escape(ui.git_error)} Source control is off.[/dim]")
+    else:
+        console.print(f"[bold]Web UI (source control and chat):[/bold] {ui.url}")
+    if open_browser:
+        webbrowser.open(ui.url)
 
 
 def _deliver(
@@ -322,6 +352,11 @@ def _deliver(
         console.print(
             f"[yellow]Paused the browser autopilot after {ap.max_auto_turns} automatic turns in a row. "
             r"Press \[g] to send this and carry on, or paste it into the chat yourself.[/yellow]"
+        )
+        session.chat_log.add(
+            "notice",
+            f"Paused the browser autopilot after {ap.max_auto_turns} automatic turns in a row. "
+            "Press G in the terminal to send the waiting message and carry on.",
         )
     elif ap.active:
         try:
@@ -389,11 +424,12 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
     ``source`` is "clipboard" (the watcher), "browser" (the extension read it from the chat) or "manual"
     ([p] and [m], which always run even if the same JSON was handled moments ago).
     """
-    runner, relay_state = session.runner, session.relay_state
+    runner, relay_state, chat_log = session.runner, session.relay_state, session.chat_log
     parsed = parse_relay_message(text)
     if parsed.kind == "ignored":
         if source == "browser":
             _print_chat_answer(text)
+            chat_log.add("assistant", text.strip())
             console.print(r"[dim]Reply complete (no tool call). Press \[t] to give it a follow-up task.[/dim]")
         elif source == "manual":
             console.print("[yellow]Clipboard text does not contain a relay tool_calls JSON block.[/yellow]")
@@ -409,6 +445,7 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
     if parsed.kind == "parse_error":
         err = parsed.error or "Unknown JSON parse error"
         console.print(Panel(Text(err), title="Relay JSON parse error", border_style="red"))
+        chat_log.add("notice", f"Could not read the chat's tool calls: {err}")
         correction = format_parse_error(err)
         session.parse_errors_in_row += 1
         if source == "browser" and session.parse_errors_in_row > MAX_AUTO_PARSE_RETRIES:
@@ -424,6 +461,7 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
     session.parse_errors_in_row = 0
     if parsed.kind == "final_answer":
         _print_chat_answer(parsed.final_answer or "", title="Final answer")
+        chat_log.add("assistant", (parsed.final_answer or "").strip(), final=True)
         return
 
     # parsed.kind == "tool_calls"
@@ -440,7 +478,16 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
             if c.tool == "browser_pick":
                 console.print("    [cyan]Waiting for you to click an element in Chrome (Esc in the page cancels)…[/cyan]")
 
-    outcomes = runner.execute_batch(parsed.tool_calls, confirm_fn=_prompt_confirmation, thought=parsed.thought)
+    tool_entry = chat_log.add("tool", parsed.thought or "", state="running",
+                              calls=[_chat_call(c) for c in parsed.tool_calls])
+
+    def confirm(call: ToolCall, spec: ToolSpec, assessment: SafetyAssessment, index: int, total: int) -> str:
+        chat_log.add("notice", f"Approve or deny {call.tool} in the terminal to continue.")
+        return _prompt_confirmation(call, spec, assessment, index, total)
+
+    outcomes = runner.execute_batch(parsed.tool_calls, confirm_fn=confirm, thought=parsed.thought)
+    chat_log.update(tool_entry, state="done",
+                    calls=[_chat_call(o.call, status=o.status, ms=o.duration_ms) for o in outcomes])
 
     summary_table = Table(box=box.SIMPLE, show_header=True)
     summary_table.add_column("ID", style="dim")
@@ -463,7 +510,8 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
         for out in outcomes if out.call.tool == "image_view" and out.status == "ok"
         for path in out.artifacts
     )
-    _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "browser", images=images)
+    via = _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "browser", images=images)
+    chat_log.update(tool_entry, delivery=via)
 
     if any(out.call.tool == "win_screenshot" and out.artifacts for out in outcomes):
         console.print(r"[cyan]Screenshot saved. Press \[i] to copy it, or the chat can request image_view.[/cyan]")
@@ -471,6 +519,40 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
 
 def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
     return f"{USER_TASK_HEADER}\ncwd: `{ctx.cwd.as_posix()}`\n\n{task.strip()}"
+
+
+def _chat_call(call: ToolCall, **result: Any) -> dict[str, Any]:
+    """One tool call as the web UI's chat lists it."""
+    args = json.dumps(call.args, ensure_ascii=False)
+    return {"tool": call.tool, "args": args if len(args) <= 240 else args[:239] + "…", **result}
+
+
+def _chat_status(session: RelaySession) -> dict[str, Any]:
+    """How a message typed in the web UI reaches the chat, for the chat view's header."""
+    ap = session.autopilot
+    if ap.active and ap.provider == "web" and ap.tab_id is None:
+        via, label = "clipboard", "No automated chat is open yet: start a new chat to open one. Until then, messages are copied to the clipboard."
+    elif ap.active:
+        target = ap.tab_title or ("Gemini" if ap.provider == "gemini" else "the chat tab")
+        via, label = "browser", f"Messages are typed into {target}."
+    else:
+        via, label = "clipboard", "Messages are copied to the clipboard. Paste each one into your chat."
+    if not session.auto_watch:
+        label += " They are sent after your next terminal command."
+    return {"delivery": via, "label": label}
+
+
+def _deliver_web_messages(session: RelaySession) -> None:
+    """Send the messages typed in the web UI's chat, in order, as [t] and [b] would."""
+    ctx = session.runner.ctx
+    for entry_id, text, new_chat in session.chat_log.take():
+        console.print(Text.assemble(("Web UI: ", "bold cyan"), text or "start a new chat"))
+        if new_chat:
+            prompt = build_bootstrap_prompt(get_all_tools(), ctx, task=text or None)
+            via = _deliver(session, prompt, "the bootstrap prompt (new chat)", new_chat=True)
+        else:
+            via = _deliver(session, _format_followup_task(text, ctx), "your task")
+        session.chat_log.update(entry_id, state=via)
 
 
 def _read_multiline_from_stdin() -> str:
@@ -543,16 +625,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         return False
 
     if key == "w":
-        try:
-            root = Workspace(runner.ctx.cwd).root
-            if session.workspace_ui is None or session.workspace_ui.workspace.root != root:
-                session.close_workspace()
-                session.workspace_ui = WorkspaceServer(root)
-                threading.Thread(target=session.workspace_ui.serve_forever, daemon=True).start()
-            console.print(f"Source control: {session.workspace_ui.url}")
-            webbrowser.open(session.workspace_ui.url)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            console.print(f"[red]{escape(str(exc))}[/red]")
+        _open_web_ui(session)
         return True
 
     if key in {"h", "?"}:
@@ -586,14 +659,16 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         _flush_keyboard_buffer()
         task = input("Task / follow-up (blank to cancel): ").strip()
         if task:
-            _deliver(session, _format_followup_task(task, runner.ctx), "your task")
+            via = _deliver(session, _format_followup_task(task, runner.ctx), "your task")
+            session.chat_log.add("user", task, state=via)
         return True
 
     if key == "b":
         _flush_keyboard_buffer()
         task = input("First task (Enter to skip): ").strip()
         prompt = build_bootstrap_prompt(get_all_tools(), runner.ctx, task=task or None)
-        _deliver(session, prompt, "the bootstrap prompt (new chat)", new_chat=True)
+        via = _deliver(session, prompt, "the bootstrap prompt (new chat)", new_chat=True)
+        session.chat_log.add("user", task, state=via, new_chat=True)
         return True
 
     if key == "r":
@@ -698,6 +773,8 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
             if p.is_dir():
                 runner.ctx.cwd = p
                 console.print(f"[green]✓ Changed active cwd to: {p.as_posix()}[/green]")
+                if session.workspace_ui is not None:
+                    _open_web_ui(session, open_browser=False)  # the open page follows the new folder
             else:
                 console.print(f"[red]Directory not found: {p}[/red]")
         return True
@@ -876,6 +953,7 @@ def _run_relay_session(
         relay_state=clipboard.ClipboardRelayState(),
         autopilot=autopilot,
         auto_watch=auto_watch,
+        ui_port=args.ui_port,
     )
 
     initial_task = args.task
@@ -890,6 +968,7 @@ def _run_relay_session(
         bootstrap = build_bootstrap_prompt(tools, ctx, task=initial_task)
         _wait_for_autopilot(session)
         via = _deliver(session, bootstrap, "the bootstrap prompt (new chat)", new_chat=True)
+        session.chat_log.add("user", initial_task or "", state=via, new_chat=True)
         if via == "browser":
             console.print("Tool calls and approval requests appear here.")
         elif via == "clipboard":
@@ -905,6 +984,9 @@ def _run_relay_session(
                 )
 
     try:
+        if not args.no_ui:
+            # Opened after the first-task prompt, so the browser does not take focus while the terminal waits.
+            _open_web_ui(session, open_browser=not args.no_open)
         return _relay_commands(session)
     finally:
         session.close_workspace()
@@ -923,6 +1005,7 @@ def _relay_commands(session: RelaySession) -> int:
         try:
             while True:
                 _process_bridge_events(ctx.bridge, on_chat_reply)
+                _deliver_web_messages(session)
                 new_text = session.relay_state.poll_new_text()
                 if new_text is not None:
                     _handle_inbound_text(new_text, session, source="clipboard")
@@ -941,6 +1024,7 @@ def _relay_commands(session: RelaySession) -> int:
         try:
             while True:
                 _process_bridge_events(ctx.bridge, on_chat_reply)
+                _deliver_web_messages(session)
                 cmd = input("relay [p/m/t/b/r/i/e/g/a/c/s/w/h/q]> ").strip().lower()
                 if not cmd:
                     continue
@@ -977,9 +1061,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the relay bootstrap prompt.")
     parser.add_argument("--cwd", default=str(Path.cwd()), help="Initial working directory for Windows tools.")
-    parser.add_argument("--ui", action="store_true", help="Open the repository's local source-control web UI.")
+    ui = parser.add_mutually_exclusive_group()
+    ui.add_argument("--ui", action="store_true", help="Open only the repository's source-control web UI, without a relay or chat.")
+    ui.add_argument("--no-ui", action="store_true", help="Do not start the local web UI (source control and chat) with the relay.")
     parser.add_argument("--ui-port", type=int, default=0, help="Local web UI port (default: an available port).")
-    parser.add_argument("--no-open", action="store_true", help="Print the web UI URL without opening a browser.")
+    parser.add_argument("--no-open", action="store_true", help="Print the web UI address without opening a browser.")
     parser.add_argument(
         "--mode",
         choices=[m.value for m in ApprovalMode],

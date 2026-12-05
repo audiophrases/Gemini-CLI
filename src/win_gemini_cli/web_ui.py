@@ -12,17 +12,39 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .chat_log import ChatLog
 from .workspace import UPLOAD_BYTES, Workspace
 
 ASSETS = Path(__file__).with_name("ui_assets")
 STATIC_FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icons.svg": "icons.svg"}
+ACTION_BYTES = 64 * 1024
+GIT_ERRORS = (ValueError, OSError, subprocess.SubprocessError)
+
+
+def folder_root(cwd: Path) -> Path:
+    """The root of the repository containing ``cwd``, or ``cwd`` itself outside a repository."""
+    try:
+        return Workspace(cwd).root
+    except GIT_ERRORS:
+        return cwd.resolve()
 
 
 class WorkspaceServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, cwd: Path, port: int = 0):
-        self.workspace = Workspace(cwd)
+    def __init__(self, cwd: Path, port: int = 0, chat: ChatLog | None = None):
+        self.chat = chat  # set when a relay session opened the UI
+        self.git_error = ""
+        try:
+            self.workspace: Workspace | None = Workspace(cwd)
+            self.root = self.workspace.root
+        except GIT_ERRORS as exc:
+            if chat is None:
+                raise
+            # The relay works in any folder, so its chat does too; only source control needs a repository.
+            self.workspace, self.root = None, cwd.resolve()
+            self.git_error = ("This folder is not a Git repository." if "not a git repository" in str(exc).lower()
+                              else str(exc))
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", port), WorkspaceRequest)
         self.authority = f"127.0.0.1:{self.server_port}"
@@ -48,6 +70,47 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def read_body(self, limit: int) -> bytes | None:
+        size = int(self.headers.get("Content-Length", "-1"))
+        if size < 0 or size > limit:
+            self.respond(413, {"error": "Request exceeds the size limit."})
+            return None
+        self.connection.settimeout(30)
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError("Incomplete request.")
+        return body
+
+    def read_object(self) -> dict | None:
+        body = self.read_body(ACTION_BYTES)
+        if body is None:
+            return None
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object.")
+        return data
+
+    def serve_chat(self, write: bool, query: dict):
+        chat = self.server.chat
+        if write:
+            # Read the body even to refuse it: Windows resets a connection closed with unread data.
+            data = self.read_object()
+            if data is None:
+                return None
+            if chat is None:
+                return self.respond(409, {"error": "Chat needs a relay session. Run web-ai-cli and press W."})
+            text, new_chat = data.get("text", ""), data.get("new_chat", False)
+            if not isinstance(text, str) or not isinstance(new_chat, bool):
+                raise ValueError("Expected a chat message.")
+            return self.respond(200, {"id": chat.submit(text, new_chat=new_chat)})
+        if chat is None:
+            return self.respond(200, {"available": False})
+        try:
+            since = max(0, int(query.get("since", ["0"])[0]))
+        except ValueError:
+            since = 0
+        return self.respond(200, {"available": True, **chat.snapshot(since)})
+
     def serve(self, write: bool):
         if self.headers.get("Host") != self.server.authority:
             return self.respond(403, {"error": "Use the local workspace URL."})
@@ -61,29 +124,32 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
                 asset = ASSETS / STATIC_FILES[url.path]
                 content_type = "text/javascript" if asset.suffix == ".js" else mimetypes.guess_type(asset.name)[0]
                 return self.respond(200, asset.read_bytes(), content_type or "application/octet-stream")
+            if url.path == "/api/chat":
+                # The transcript has its own lock: polling it never waits behind a slow fetch or push.
+                return self.serve_chat(write, query)
+            if workspace is None:
+                if not write and url.path == "/api/state":
+                    root = self.server.root
+                    return self.respond(200, {"git": False, "name": root.name or str(root), "root": str(root),
+                                              "error": self.server.git_error, "chat": True})
+                return self.respond(409, {"error": self.server.git_error})
             with self.server.lock:
                 if not write and url.path == "/api/state":
                     state = workspace.status()
-                    result = {**state, "history": workspace.history(state)}
+                    result = {**state, "git": True, "history": workspace.history(state),
+                              "branches": workspace.branches(), "chat": self.server.chat is not None}
                 elif not write and url.path == "/api/diff":
                     result = workspace.diff(query.get("scope", [""])[0], query.get("path", [""])[0])
-                elif write and url.path in ("/api/action", "/api/upload"):
-                    upload = url.path == "/api/upload"
-                    size = int(self.headers.get("Content-Length", "-1"))
-                    if size < 0 or size > (UPLOAD_BYTES if upload else 64 * 1024):
-                        return self.respond(413, {"error": "Request exceeds the size limit."})
-                    self.connection.settimeout(30)
-                    body = self.rfile.read(size)
-                    if len(body) != size:
-                        raise ValueError("Incomplete request.")
-                    if upload:
-                        message = workspace.upload(query.get("name", [""])[0], body)
-                    else:
-                        data = json.loads(body)
-                        if not isinstance(data, dict):
-                            raise ValueError("Expected an action object.")
-                        message = workspace.change(data.get("action"), data)
-                    result = {"message": message}
+                elif write and url.path == "/api/upload":
+                    body = self.read_body(UPLOAD_BYTES)
+                    if body is None:
+                        return None
+                    result = {"message": workspace.upload(query.get("name", [""])[0], body)}
+                elif write and url.path == "/api/action":
+                    data = self.read_object()
+                    if data is None:
+                        return None
+                    result = {"message": workspace.change(data.get("action"), data)}
                 else:
                     return self.respond(404, {"error": "Unknown route."})
             self.respond(200, result)

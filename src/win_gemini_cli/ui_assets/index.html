@@ -16,6 +16,7 @@
       <nav aria-label="Workspace">
         <button id="nav-tree" class="nav-item active"><svg class="icon" aria-hidden="true"><use href="/icons.svg#tree"></use></svg> Working tree <span id="nav-count" class="nav-count">0</span></button>
         <button id="nav-history" class="nav-item"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"></use></svg> Commit history</button>
+        <button id="nav-chat" class="nav-item"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chat"></use></svg> Chat <span id="chat-unread" class="nav-count" hidden>0</span></button>
       </nav>
     </div>
     <div class="rail-bottom"><button id="shortcuts"><svg class="icon" aria-hidden="true"><use href="/icons.svg#keyboard"></use></svg> Shortcuts</button><div class="session"><span class="lamp"></span> Local workspace</div></div>
@@ -24,14 +25,15 @@
     <header class="topbar"><div class="crumb"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder"></use></svg> <span>Workspace</span> <svg class="icon" aria-hidden="true"><use href="/icons.svg#chevron"></use></svg> <strong id="repo-name">Repository</strong></div><button id="refresh" class="ghost" title="Refresh workspace (R)"><svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh"></use></svg> <span>Refresh</span></button></header>
     <div class="page">
       <div class="page-heading">
-        <div><h1 id="page-title">Source control</h1><div class="branch-info"><span class="branch-pill"><svg class="icon" aria-hidden="true"><use href="/icons.svg#branch"></use></svg> <span id="branch">…</span></span><span id="tracking"></span></div></div>
-        <div class="actions"><button id="upload-open"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg> Upload files</button><button id="push-open" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg> Push</button></div>
+        <div><h1 id="page-title">Source control</h1><div class="branch-info"><button id="branch-open" class="branch-pill" title="Switch or create a branch (B)"><svg class="icon" aria-hidden="true"><use href="/icons.svg#branch"></use></svg> <span id="branch">…</span> <svg class="icon caret" aria-hidden="true"><use href="/icons.svg#chevron"></use></svg></button><span id="tracking"></span></div></div>
+        <div class="actions"><button id="upload-open"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg> Upload files</button><button id="fetch"><svg class="icon" aria-hidden="true"><use href="/icons.svg#fetch"></use></svg> Fetch</button><button id="pull"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pull"></use></svg> Pull</button><button id="push-open" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg> Push</button></div>
       </div>
       <div id="notice" role="status" hidden></div>
+      <div id="source-view">
       <section id="metrics" aria-label="Repository summary">
         <div class="metric"><span class="metric-icon blue"><svg class="icon" aria-hidden="true"><use href="/icons.svg#changed"></use></svg></span><div><span class="metric-label">Working changes</span><strong id="working-count">—</strong></div></div>
         <div class="metric"><span class="metric-icon green"><svg class="icon" aria-hidden="true"><use href="/icons.svg#layers"></use></svg></span><div><span class="metric-label">Staged files</span><strong id="staged-count">—</strong></div></div>
-        <div class="metric"><span class="metric-icon purple"><svg class="icon" aria-hidden="true"><use href="/icons.svg#commit"></use></svg></span><div><span id="ahead-label" class="metric-label">Commits ahead</span><strong id="ahead-count">—</strong></div></div>
+        <div class="metric"><span class="metric-icon purple"><svg class="icon" aria-hidden="true"><use href="/icons.svg#commit"></use></svg></span><div><span id="ahead-label" class="metric-label">Ahead / behind</span><strong id="ahead-count">—</strong></div></div>
       </section>
       <div class="panes">
         <section class="panel side-panel" aria-label="Repository changes">
@@ -53,6 +55,17 @@
           <div class="diff-foot"><span id="scope-label">Unified diff</span><span id="preview-limit"></span></div>
         </section>
       </div>
+      </div>
+      <section id="chat-view" class="panel" aria-label="Chat" hidden>
+        <div class="panel-title"><span><svg class="icon" aria-hidden="true"><use href="/icons.svg#chat"></use></svg></span><h2>Relay chat</h2>
+          <span id="chat-delivery" class="chat-delivery"></span>
+          <button id="chat-new" class="small-tool" title="Start a new relay chat. Text in the box becomes its first task."><svg class="icon" aria-hidden="true"><use href="/icons.svg#compose"></use></svg> <span>New chat</span></button></div>
+        <div id="chat-log" aria-live="polite"></div>
+        <form id="chat-form" class="chat-compose">
+          <textarea id="chat-input" rows="2" maxlength="20000" placeholder="Ask the assistant to do something…" aria-label="Message"></textarea>
+          <button type="submit" id="chat-send" class="primary" disabled><svg class="icon" aria-hidden="true"><use href="/icons.svg#send"></use></svg> Send</button>
+        </form>
+      </section>
     </div>
   </main>
   <dialog id="dialog"><form method="dialog" class="dialog-close"><button class="icon-only" aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="/icons.svg#x"></use></svg></button></form>
@@ -60,8 +73,12 @@
       <label id="dropzone" class="dropzone" for="picker"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg> <strong>Choose files or drop them here</strong><span>Up to 16 MiB per file</span></label>
       <input id="picker" type="file" multiple><ul id="upload-list"></ul><button id="upload-submit" class="primary" disabled>Upload files</button></section>
     <section id="push-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg></span><h2>Push commits</h2><p id="push-detail"></p><button id="push-submit" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg> Push commits</button></section>
+    <section id="branch-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#branch"></use></svg></span><h2>Branches</h2><p>Switching keeps your uncommitted changes. Git stops if a change would be overwritten.</p>
+      <div id="branch-list" class="branch-list"></div>
+      <form id="branch-form" class="inline-form"><input id="branch-name" class="field" placeholder="New branch name" aria-label="New branch name" autocomplete="off" spellcheck="false"><button type="submit" id="branch-create" class="primary" disabled><svg class="icon" aria-hidden="true"><use href="/icons.svg#plus"></use></svg> Create</button></form></section>
+    <section id="discard-panel" hidden><span class="dialog-icon danger"><svg class="icon" aria-hidden="true"><use href="/icons.svg#undo"></use></svg></span><h2 id="discard-title">Discard changes</h2><p id="discard-detail"></p><button id="discard-submit" class="danger"><svg class="icon" aria-hidden="true"><use href="/icons.svg#undo"></use></svg> <span id="discard-label">Discard changes</span></button></section>
     <section id="help-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#keyboard"></use></svg></span><h2>Keyboard shortcuts</h2>
-      <dl><dt>Refresh workspace</dt><dd><kbd>R</kbd></dd><dt>Filter files or history</dt><dd><kbd>/</kbd></dd><dt>Commit staged changes</dt><dd><kbd>Ctrl / ⌘</kbd> + <kbd>Enter</kbd></dd><dt>Close dialog</dt><dd><kbd>Esc</kbd></dd></dl></section>
+      <dl><dt>Refresh workspace</dt><dd><kbd>R</kbd></dd><dt>Filter files or history</dt><dd><kbd>/</kbd></dd><dt>Switch or create a branch</dt><dd><kbd>B</kbd></dd><dt>Commit staged changes</dt><dd><kbd>Ctrl / ⌘</kbd> + <kbd>Enter</kbd></dd><dt>Send a chat message</dt><dd><kbd>Enter</kbd></dd><dt>New line in a chat message</dt><dd><kbd>Shift</kbd> + <kbd>Enter</kbd></dd><dt>Close dialog</dt><dd><kbd>Esc</kbd></dd></dl></section>
     <p id="dialog-error" role="alert" hidden></p>
   </dialog>
 </body>
