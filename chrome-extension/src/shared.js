@@ -28,7 +28,7 @@ export const MSG = {
 };
 
 // What this extension can do beyond the browser_* tools, announced to gemini-cli in its hello message.
-export const FEATURES = ['neon', 'neon_images'];
+export const FEATURES = ['neon', 'neon_images', 'web_chat'];
 
 export function errorMessage(err) {
   return (err && err.message) || String(err);

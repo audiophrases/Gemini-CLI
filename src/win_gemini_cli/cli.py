@@ -1,4 +1,4 @@
-"""Interactive Windows Terminal UI and clipboard relay loop for Gemini Neon."""
+"""Interactive Windows Terminal UI and clipboard relay loop for web chats."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from rich import box
 from rich.console import Console
@@ -23,7 +24,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__, clipboard
-from .autopilot import DEFAULT_MAX_AUTO_TURNS, NEON_FEATURE, GeminiAutopilot, reply_to_relay_text
+from .autopilot import DEFAULT_MAX_AUTO_TURNS, ChatAutopilot, reply_to_relay_text
 from .bridge import (
     DEFAULT_BRIDGE_PORT,
     DEFAULT_EXTENSION_ID,
@@ -54,7 +55,7 @@ else:
 
 console = Console()
 
-# Malformed JSON from Neon gets an automatic correction request at most this many times in a row.
+# Malformed JSON from the chat gets an automatic correction request at most this many times in a row.
 MAX_AUTO_PARSE_RETRIES = 3
 
 _RISK_STYLES = {
@@ -90,10 +91,10 @@ def _print_banner(
     tool_count: int,
     auto_watch: bool,
     bridge: BrowserBridge | None,
-    autopilot: GeminiAutopilot,
+    autopilot: ChatAutopilot,
 ) -> None:
     body = Text()
-    body.append("Win-Gemini Clipboard Relay ", style="bold bright_cyan")
+    body.append("Web AI CLI ", style="bold bright_cyan")
     body.append(f"v{__version__}", style="dim")
     body.append(f"  |  Protocol: {PROTOCOL_VERSION}\n", style="dim")
     body.append("Workspace (cwd): ", style="bold")
@@ -107,12 +108,12 @@ def _print_banner(
     body.append("\nChrome bridge: ", style="bold")
     if bridge is not None:
         body.append(bridge.url, style="bright_white")
-        body.append("  (waiting for the Win-Gemini Bridge extension)", style="dim")
+        body.append("  (waiting for the Web AI CLI Bridge extension)", style="dim")
     else:
         body.append("off", style="yellow")
-    body.append("\nMessages to Neon: ", style="bold")
+    body.append("\nChat delivery: ", style="bold")
     if autopilot.enabled:
-        body.append("typed into Gemini by the extension", style="bright_green")
+        body.append(autopilot.chat_url or "Gemini", style="bright_green")
         body.append("  (clipboard while it is not connected)", style="dim")
     else:
         body.append("clipboard (copy and paste)", style="yellow")
@@ -141,7 +142,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             r"[bold]\[r][/bold] re-copy last  "
             r"[bold]\[i][/bold] copy image  "
             r"[bold]\[e][/bold] picked element  "
-            r"[bold]\[g][/bold] Gemini autopilot  "
+            r"[bold]\[g][/bold] browser autopilot  "
             r"[bold]\[a][/bold] approval mode  "
             r"[bold]\[c][/bold] change cwd  "
             r"[bold]\[s][/bold] tools/stats  "
@@ -159,7 +160,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             "[bold]r[/bold] re-copy, "
             "[bold]i[/bold] image, "
             "[bold]e[/bold] picked element, "
-            "[bold]g[/bold] Gemini autopilot, "
+            "[bold]g[/bold] browser autopilot, "
             "[bold]a[/bold] mode, "
             "[bold]c[/bold] cwd, "
             "[bold]s[/bold] stats, "
@@ -179,31 +180,26 @@ def _print_picked_element(picked: dict) -> None:
         body.append(f"Text: {snippet}\n", style="white")
     body.append(f"Page: {tab.get('title') or ''} ", style="dim")
     body.append(f"{tab.get('url') or ''}\n", style="dim")
-    body.append(r"Press [e] to hand it to Neon.", style="bold green")
+    body.append(r"Press [e] to hand it to the chat.", style="bold green")
     console.print(Panel(body, title="Element picked in Chrome", border_style="cyan", box=box.ROUNDED))
 
 
 def _process_bridge_events(
     bridge: Any,
-    on_neon_reply: Callable[[dict[str, Any]], None] | None = None,
+    on_chat_reply: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    """Surface connection changes and picks queued by the browser bridge thread; pass Neon's replies on."""
+    """Surface connection changes and picks queued by the browser bridge thread; pass chat replies on."""
     if bridge is None:
         return
     for event in bridge.poll_events():
         data = event.data
-        if event.kind == "neon_reply":
-            if on_neon_reply is not None:
-                on_neon_reply(data)
+        if event.kind in {"neon_reply", "chat_reply"}:
+            if on_chat_reply is not None:
+                on_chat_reply({**data, "provider": "web" if event.kind == "chat_reply" else "gemini"})
         elif event.kind == "connected":
             console.print(
-                f"[green]✓ Chrome extension connected[/green] [dim](Win-Gemini Bridge v{escape(str(data.get('extension_version')))})[/dim]"
+                f"[green]✓ Chrome extension connected[/green] [dim](Web AI CLI Bridge v{escape(str(data.get('extension_version')))})[/dim]"
             )
-            if NEON_FEATURE not in (data.get("features") or ()):
-                console.print(
-                    "[yellow]This extension version cannot type into Gemini for you. Click the reload icon of "
-                    "Win-Gemini Bridge in chrome://extensions to update it.[/yellow]"
-                )
         elif event.kind == "disconnected":
             console.print("[yellow]Chrome extension disconnected.[/yellow]")
         elif event.kind == "element_picked":
@@ -213,7 +209,7 @@ def _process_bridge_events(
             console.print(f"[red]Browser bridge refused a connection from origin {escape(origin)}.[/red]")
             if origin.startswith("chrome-extension://"):
                 console.print(
-                    "[dim]If that is your Win-Gemini Bridge extension with a modified manifest key, restart with "
+                    "[dim]If that is your Web AI CLI Bridge extension with a modified manifest key, restart with "
                     f"--bridge-allow-origin {escape(origin)}[/dim]"
                 )
         elif event.kind == "busy_rejected":
@@ -283,11 +279,11 @@ def _prompt_confirmation(
 
 @dataclass
 class RelaySession:
-    """State of one interactive relay: tools, clipboard watcher and the Gemini autopilot."""
+    """State of one interactive relay: tools, clipboard watcher and the browser autopilot."""
 
     runner: RelayRunner
     relay_state: clipboard.ClipboardRelayState
-    autopilot: GeminiAutopilot
+    autopilot: ChatAutopilot
     auto_watch: bool
     parse_errors_in_row: int = 0
     # A message left on the clipboard when the autopilot paused itself; [g] sends it once resumed.
@@ -312,11 +308,11 @@ def _deliver(
     automatic: bool = False,
     images: tuple[Path, ...] = (),
 ) -> str:
-    """Hand an outbound message to Neon: typed into Gemini by the extension when possible, else the clipboard.
+    """Hand an outbound message to the chat: typed into the chat by the extension when possible, else the clipboard.
 
     ``automatic`` marks messages sent without the user stepping in (tool results, JSON corrections); they
-    count toward the autopilot's limit of turns in a row. ``submit=False`` only fills Gemini's prompt box.
-    Returns "gemini", "clipboard" or "failed".
+    count toward the autopilot's limit of turns in a row. ``submit=False`` only fills the chat's prompt box.
+    Returns "browser", "clipboard" or "failed".
     """
     ap = session.autopilot
     check_draft = False
@@ -324,27 +320,27 @@ def _deliver(
         ap.enabled = False
         session.held_outbound = (text, what, images)
         console.print(
-            f"[yellow]Paused the Gemini autopilot after {ap.max_auto_turns} automatic turns in a row. "
-            r"Press \[g] to send this and carry on, or paste it into Gemini yourself.[/yellow]"
+            f"[yellow]Paused the browser autopilot after {ap.max_auto_turns} automatic turns in a row. "
+            r"Press \[g] to send this and carry on, or paste it into the chat yourself.[/yellow]"
         )
     elif ap.active:
         try:
             receipt = ap.send(text, new_chat=new_chat, submit=submit, images=images)
         except BridgeError as exc:
             check_draft = True
-            console.print(f"[yellow]Could not type into Gemini: {escape(str(exc))}[/yellow]")
+            console.print(f"[yellow]Could not type into the chat: {escape(str(exc))}[/yellow]")
         else:
             ap.auto_turns = ap.auto_turns + 1 if automatic else 0
             session.relay_state.remember_outbound(text)
-            where = escape(receipt.title or "the Gemini tab")
+            where = escape(receipt.title or "the chat tab")
             if submit:
-                console.print(f"[green]➜ Sent {escape(what)} to Gemini[/green] [dim]({where}); waiting for Neon…[/dim]")
+                console.print(f"[green]➜ Sent {escape(what)} to the chat[/green] [dim]({where}); waiting for a reply…[/dim]")
             else:
                 console.print(
-                    f"[green]➜ Put {escape(what)} in Gemini's prompt box[/green] [dim]({where}). "
+                    f"[green]➜ Put {escape(what)} in the chat's prompt box[/green] [dim]({where}). "
                     "Add your question there and press Enter.[/dim]"
                 )
-            return "gemini"
+            return "browser"
     try:
         session.relay_state.publish_outbound(text)
     except clipboard.ClipboardError as exc:
@@ -356,9 +352,9 @@ def _deliver(
         via = "clipboard"
         console.print(f"[bold green]✓ Copied {escape(what)} ({len(text)} chars) to clipboard.[/bold green]")
         if check_draft:
-            console.print("Check the latest Gemini turn and draft. If the text is missing, paste it with Ctrl+V.")
+            console.print("Check the latest chat turn and draft. If the text is missing, paste it with Ctrl+V.")
         else:
-            console.print("Paste the text into Gemini with Ctrl+V.")
+            console.print("Paste the text into the chat with Ctrl+V.")
     if images:
         console.print(
             f"[cyan]This result includes {len(images)} image preview(s). Before sending the draft, "
@@ -367,72 +363,72 @@ def _deliver(
     return via
 
 
-def _print_neon_answer(text: str, title: str = "Neon's answer") -> None:
+def _print_chat_answer(text: str, title: str = "Chat reply") -> None:
     console.print(Panel(Text(text.strip() or "(empty reply)"), title=title, border_style="green", box=box.ROUNDED))
 
 
-def _handle_neon_reply(session: RelaySession, data: dict[str, Any]) -> None:
+def _handle_chat_reply(session: RelaySession, data: dict[str, Any]) -> None:
     """A finished reply in a relay conversation, reported by the extension's Gemini content script."""
     ap = session.autopilot
-    if ap.is_stale(data):
+    if not ap.accepts_reply(data) or ap.is_stale(data):
         return
     if not ap.enabled:
         if not session.told_autopilot_off:
             session.told_autopilot_off = True
             console.print(
-                r"[dim]Neon replied in Chrome, but the Gemini autopilot is off (\[g] turns it on); copy its JSON as usual.[/dim]"
+                r"[dim]The chat replied in Chrome, but the browser autopilot is off (\[g] turns it on); copy its JSON as usual.[/dim]"
             )
         return
     ap.note_reply(data)
-    _handle_inbound_text(reply_to_relay_text(data), session, source="gemini")
+    _handle_inbound_text(reply_to_relay_text(data), session, source="browser")
 
 
 def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipboard") -> None:
-    """Act on a message from Neon.
+    """Act on a message from the chat.
 
-    ``source`` is "clipboard" (the watcher), "gemini" (the extension read it from the chat) or "manual"
+    ``source`` is "clipboard" (the watcher), "browser" (the extension read it from the chat) or "manual"
     ([p] and [m], which always run even if the same JSON was handled moments ago).
     """
     runner, relay_state = session.runner, session.relay_state
     parsed = parse_relay_message(text)
     if parsed.kind == "ignored":
-        if source == "gemini":
-            _print_neon_answer(text)
-            console.print(r"[dim]Neon is done (no tool call). Press \[t] to give it a follow-up task.[/dim]")
+        if source == "browser":
+            _print_chat_answer(text)
+            console.print(r"[dim]Reply complete (no tool call). Press \[t] to give it a follow-up task.[/dim]")
         elif source == "manual":
-            console.print("[yellow]Clipboard text does not contain a Win-Gemini tool_calls JSON block.[/yellow]")
+            console.print("[yellow]Clipboard text does not contain a relay tool_calls JSON block.[/yellow]")
         else:
             console.print("[dim]Clipboard updated (plain text, no tool_calls JSON — still watching).[/dim]")
         return
 
     relay_state.mark_processed(text)
     if source != "manual" and session.autopilot.seen_from_other_source(parsed.raw_json, source):
-        console.print("[dim]Skipped a second copy of Neon's last message (it came from both the Gemini tab and the clipboard).[/dim]")
+        console.print("[dim]Skipped a second copy of the last reply (it came from both the chat tab and the clipboard).[/dim]")
         return
 
     if parsed.kind == "parse_error":
         err = parsed.error or "Unknown JSON parse error"
-        console.print(Panel(Text(err), title="Neon JSON Parse Error", border_style="red"))
+        console.print(Panel(Text(err), title="Relay JSON parse error", border_style="red"))
         correction = format_parse_error(err)
         session.parse_errors_in_row += 1
-        if source == "gemini" and session.parse_errors_in_row > MAX_AUTO_PARSE_RETRIES:
+        if source == "browser" and session.parse_errors_in_row > MAX_AUTO_PARSE_RETRIES:
             relay_state.publish_outbound(correction)
             console.print(
-                f"[yellow]Neon sent malformed JSON {session.parse_errors_in_row} times in a row, so the correction "
-                "request was copied to the clipboard instead of sent. Paste it into Gemini if you want another try.[/yellow]"
+                f"[yellow]The chat sent malformed JSON {session.parse_errors_in_row} times in a row, so the correction "
+                "request was copied to the clipboard instead of sent. Paste it into the chat if you want another try.[/yellow]"
             )
             return
-        _deliver(session, correction, "a request to fix the JSON", automatic=source == "gemini")
+        _deliver(session, correction, "a request to fix the JSON", automatic=source == "browser")
         return
 
     session.parse_errors_in_row = 0
     if parsed.kind == "final_answer":
-        _print_neon_answer(parsed.final_answer or "", title="Gemini Neon Final Answer")
+        _print_chat_answer(parsed.final_answer or "", title="Final answer")
         return
 
     # parsed.kind == "tool_calls"
     if parsed.thought:
-        console.print(f"[bold cyan]Neon thought:[/bold cyan] {escape(parsed.thought)}")
+        console.print(f"[bold cyan]Tool note:[/bold cyan] {escape(parsed.thought)}")
     for warn in parsed.warnings:
         console.print(f"[yellow]Parser note:[/yellow] {escape(warn)}")
 
@@ -467,10 +463,10 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
         for out in outcomes if out.call.tool == "image_view" and out.status == "ok"
         for path in out.artifacts
     )
-    _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "gemini", images=images)
+    _deliver(session, result_block, "[WINDOWS TOOL RESULT]", automatic=source == "browser", images=images)
 
     if any(out.call.tool == "win_screenshot" and out.artifacts for out in outcomes):
-        console.print(r"[cyan]Screenshot saved. Press \[i] to copy it, or Neon can request image_view.[/cyan]")
+        console.print(r"[cyan]Screenshot saved. Press \[i] to copy it, or the chat can request image_view.[/cyan]")
 
 
 def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
@@ -478,7 +474,7 @@ def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
 
 
 def _read_multiline_from_stdin() -> str:
-    console.print("[cyan]Paste Neon's response below. Type [bold]END[/bold] on its own line when finished:[/cyan]")
+    console.print("[cyan]Paste the chat response below. Type [bold]END[/bold] on its own line when finished:[/cyan]")
     lines: list[str] = []
     while True:
         try:
@@ -499,6 +495,9 @@ def _cycle_mode(current: ApprovalMode) -> ApprovalMode:
 
 def _print_autopilot_status(session: RelaySession) -> None:
     ap = session.autopilot
+    if ap.provider == "clipboard":
+        console.print("Chat delivery: clipboard. Select --gemini or --chat-url URL for browser automation.")
+        return
     if ap.bridge is None:
         state = "[yellow]off[/yellow] (the Chrome bridge is off)"
     elif not ap.enabled:
@@ -507,17 +506,19 @@ def _print_autopilot_status(session: RelaySession) -> None:
         state = "[yellow]unavailable[/yellow]: click the extension's reload icon in chrome://extensions to update it"
     elif not ap.available:
         state = "[yellow]waiting for the Chrome extension[/yellow]; messages go through the clipboard meanwhile"
+    elif ap.tab_id is None and ap.chat_url:
+        state = f"[green]on[/green], selected URL: {escape(ap.chat_url)}"
     elif ap.tab_id is None:
-        state = "[green]on[/green]; the next message goes to the Gemini tab you used last"
+        state = "[green]on[/green]; the next message goes to the last Gemini tab"
     else:
-        state = f"[green]on[/green]; relay chat: {escape(ap.tab_title or 'Gemini')} [dim]{escape(ap.chat_path or '')}[/dim]"
-    console.print(f"[bold]Gemini autopilot:[/bold] {state}")
-    if not ap.available:
+        state = f"[green]on[/green]; relay chat: {escape(ap.tab_title or 'chat tab')} [dim]{escape(ap.chat_path or '')}[/dim]"
+    console.print(f"[bold]browser autopilot:[/bold] {state}")
+    if not ap.available or ap.provider != "gemini":
         return
     try:
         result = ap.bridge.request("neon.status", timeout=10)
     except BridgeError as exc:
-        console.print(f"[dim]  Could not list the Gemini tabs: {escape(str(exc))}[/dim]")
+        console.print(f"[dim]  Could not list the chat tabs: {escape(str(exc))}[/dim]")
         return
     tabs = result.get("tabs") if isinstance(result, dict) else None
     if not tabs:
@@ -528,7 +529,7 @@ def _print_autopilot_status(session: RelaySession) -> None:
         elif not tab.get("ready"):
             detail = "[yellow]prompt box not found (signed out, or still loading?)[/yellow]"
         else:
-            detail = "[green]ready[/green]" + (" [cyan](Neon is writing)[/cyan]" if tab.get("generating") else "")
+            detail = "[green]ready[/green]" + (" [cyan](Writing)[/cyan]" if tab.get("generating") else "")
         console.print(
             f"  [dim]tab {escape(str(tab.get('id')))}[/dim] {escape(str(tab.get('title') or ''))} "
             f"[dim]{escape(str(tab.get('chat_path') or ''))}[/dim] {detail}"
@@ -583,7 +584,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
 
     if key == "t":
         _flush_keyboard_buffer()
-        task = input("Task / follow-up for Neon (blank to cancel): ").strip()
+        task = input("Task / follow-up (blank to cancel): ").strip()
         if task:
             _deliver(session, _format_followup_task(task, runner.ctx), "your task")
         return True
@@ -592,7 +593,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         _flush_keyboard_buffer()
         task = input("First task (Enter to skip): ").strip()
         prompt = build_bootstrap_prompt(get_all_tools(), runner.ctx, task=task or None)
-        _deliver(session, prompt, "the bootstrap prompt (new Neon chat)", new_chat=True)
+        _deliver(session, prompt, "the bootstrap prompt (new chat)", new_chat=True)
         return True
 
     if key == "r":
@@ -627,7 +628,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         relay_state.sync_sequence()
         console.print(
             f"[green]✓ Copied image ({escape(img_path.name)}) to clipboard! "
-            r"Paste into Neon with Ctrl+V, then press \[r] to restore text result.[/green]"
+            r"Paste into the chat with Ctrl+V, then press \[r] to restore text result.[/green]"
         )
         return True
 
@@ -636,7 +637,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         picked = bridge.last_picked if bridge is not None else None
         if not picked:
             console.print(
-                "[yellow]No element picked yet. In Chrome, click the Win-Gemini Bridge icon → Pick an element "
+                "[yellow]No element picked yet. In Chrome, click the Web AI CLI Bridge icon → Pick an element "
                 "(or press Alt+Shift+P).[/yellow]"
             )
             return True
@@ -664,6 +665,9 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         return True
 
     if key == "g":
+        if ap.provider == "clipboard" or not session.auto_watch:
+            console.print("Use --gemini or --chat-url URL in an interactive watch session to enable browser automation.")
+            return True
         if ap.bridge is None:
             console.print("[yellow]The Chrome bridge is off (--no-bridge), so messages go through the clipboard.[/yellow]")
             return True
@@ -671,11 +675,11 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         ap.auto_turns = 0
         held, session.held_outbound = session.held_outbound, None
         if not ap.enabled:
-            console.print("[yellow]Gemini autopilot off: messages go through the clipboard again.[/yellow]")
+            console.print("[yellow]browser autopilot off: messages go through the clipboard again.[/yellow]")
             return True
-        console.print("[green]Gemini autopilot on: gemini-cli types its messages into Gemini and reads Neon's replies.[/green]")
+        console.print("[green]Browser autopilot on.[/green]")
         if not ap.available:
-            console.print("[dim]It starts working once the Chrome extension (0.2 or later) is connected.[/dim]")
+            console.print("[dim]Connect or reload the Chrome extension to use the selected adapter.[/dim]")
         if held is not None:
             text, what, images = held
             _deliver(session, text, what, images=images)
@@ -808,7 +812,7 @@ def _start_bridge(args: argparse.Namespace) -> BrowserBridge | None:
     if args.no_bridge:
         return None
     origins = {extension_origin(DEFAULT_EXTENSION_ID), *args.bridge_allow_origin}
-    bridge = BrowserBridge(port=args.bridge_port, allowed_origins=origins)
+    bridge = BrowserBridge(port=args.bridge_port, allowed_origins=origins, chat_provider=_chat_provider(args))
     try:
         bridge.start()
     except OSError as exc:
@@ -822,7 +826,7 @@ def _start_bridge(args: argparse.Namespace) -> BrowserBridge | None:
 
 
 def _wait_for_autopilot(session: RelaySession, timeout: float = 45.0) -> bool:
-    """At startup, give the extension a moment to connect so the bootstrap can go straight into Gemini."""
+    """At startup, give the extension a moment to connect so the bootstrap can go straight into the chat."""
     ap = session.autopilot
     bridge = ap.bridge
     if not ap.enabled or bridge is None:
@@ -831,7 +835,7 @@ def _wait_for_autopilot(session: RelaySession, timeout: float = 45.0) -> bool:
         if not session.auto_watch or msvcrt is None:
             return False
         console.print(
-            "[cyan]Waiting for the Chrome extension: switch to your Gemini tab or click the extension's icon to "
+            "[cyan]Waiting for the Chrome extension: switch to your chat tab or click the extension's icon to "
             "connect now (press any key to use the clipboard instead)…[/cyan]"
         )
         deadline = time.monotonic() + timeout
@@ -844,6 +848,8 @@ def _wait_for_autopilot(session: RelaySession, timeout: float = 45.0) -> bool:
                 return False
             time.sleep(0.1)
     _process_bridge_events(bridge)  # prints "connected" (and a hint if the extension is too old)
+    if ap.extension_too_old:
+        console.print("Reload the updated Chrome extension to enable the selected chat adapter.")
     return ap.active
 
 
@@ -854,8 +860,11 @@ def _run_relay_session(
     tools: list[ToolSpec],
     auto_watch: bool,
 ) -> int:
-    autopilot = GeminiAutopilot(
+    autopilot = ChatAutopilot(
         ctx.bridge,
+        provider=_chat_provider(args), chat_url=args.chat_url,
+        selectors={key: value for key in ("composer", "reply", "send", "busy", "user")
+                   if (value := getattr(args, key + "_selector"))},
         # The autopilot needs the watch loop: in --manual mode replies would wait for the next command.
         enabled=ctx.bridge is not None and auto_watch and not args.no_autopilot,
         max_auto_turns=max(1, args.max_auto_turns),
@@ -880,16 +889,18 @@ def _run_relay_session(
     if not args.no_clipboard_init:
         bootstrap = build_bootstrap_prompt(tools, ctx, task=initial_task)
         _wait_for_autopilot(session)
-        via = _deliver(session, bootstrap, "the bootstrap prompt (new Neon chat)", new_chat=True)
-        if via == "gemini":
+        via = _deliver(session, bootstrap, "the bootstrap prompt (new chat)", new_chat=True)
+        if via == "browser":
             console.print("Tool calls and approval requests appear here.")
         elif via == "clipboard":
             console.print(
-                "Send the prompt in Gemini if it is still pending. Click [bold]Copy[/bold] on each JSON tool call."
+                "Send the prompt in the chat if it is still pending. Click [bold]Copy[/bold] on each JSON tool call."
             )
-            if autopilot.enabled:
+            if autopilot.provider == "web" and autopilot.enabled:
+                console.print(r"[dim]Press \[b] to start a new automated chat once the extension is ready.[/dim]")
+            elif autopilot.enabled:
                 console.print(
-                    "[dim]Once the Chrome extension connects, Neon's replies are picked up from the Gemini tab "
+                    "[dim]Once the Chrome extension connects, chat replies are picked up from the chat tab "
                     "and the results typed back in, without copying.[/dim]"
                 )
 
@@ -903,15 +914,15 @@ def _relay_commands(session: RelaySession) -> int:
     auto_watch = session.auto_watch
     ctx = session.runner.ctx
 
-    def on_neon_reply(data: dict[str, Any]) -> None:
-        _handle_neon_reply(session, data)
+    def on_chat_reply(data: dict[str, Any]) -> None:
+        _handle_chat_reply(session, data)
 
     _print_shortcuts(auto_watch)
     if auto_watch:
         console.print(r"[dim]Listening to Windows clipboard changes (Ctrl+C or \[q] to quit)...[/dim]")
         try:
             while True:
-                _process_bridge_events(ctx.bridge, on_neon_reply)
+                _process_bridge_events(ctx.bridge, on_chat_reply)
                 new_text = session.relay_state.poll_new_text()
                 if new_text is not None:
                     _handle_inbound_text(new_text, session, source="clipboard")
@@ -929,7 +940,7 @@ def _relay_commands(session: RelaySession) -> int:
     else:
         try:
             while True:
-                _process_bridge_events(ctx.bridge, on_neon_reply)
+                _process_bridge_events(ctx.bridge, on_chat_reply)
                 cmd = input("relay [p/m/t/b/r/i/e/g/a/c/s/w/h/q]> ").strip().lower()
                 if not cmd:
                     continue
@@ -942,12 +953,29 @@ def _relay_commands(session: RelaySession) -> int:
     return 0
 
 
+def _chat_provider(args: argparse.Namespace) -> str:
+    if args.chat_url:
+        return "web"
+    return "gemini" if args.gemini else "clipboard"
+
+
+def _chat_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        if url.scheme in {"http", "https"} and url.hostname and url.username is None and url.password is None:
+            if url.port is None or url.port > 0:
+                return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use an http(s) chat URL without embedded credentials.")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="web-ai-cli" if Path(sys.argv[0]).stem == "web-ai-cli" else "gemini-cli",
-        description="Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com).",
+        description="Use Windows tools from any web chat through the clipboard or an optional browser adapter.",
     )
-    parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the Neon bootstrap prompt.")
+    parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the relay bootstrap prompt.")
     parser.add_argument("--cwd", default=str(Path.cwd()), help="Initial working directory for Windows tools.")
     parser.add_argument("--ui", action="store_true", help="Open the repository's local source-control web UI.")
     parser.add_argument("--ui-port", type=int, default=0, help="Local web UI port (default: an available port).")
@@ -971,17 +999,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Localhost port for the Chrome extension bridge (default {DEFAULT_BRIDGE_PORT}, env WIN_GEMINI_BRIDGE_PORT).",
     )
     parser.add_argument("--no-bridge", action="store_true", help="Do not start the Chrome extension bridge.")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--gemini", action="store_true", help="Use the built-in Gemini browser adapter.")
+    target.add_argument("--chat-url", type=_chat_url, help="Automate a chosen chat URL in Chrome. Default delivery is clipboard.")
+    for key, label in (("composer", "message editor"), ("reply", "assistant response"),
+                       ("send", "send button"), ("busy", "visible generation indicator"), ("user", "posted user message")):
+        parser.add_argument(f"--{key}-selector", metavar="CSS", help=f"CSS selector for the {label} with --chat-url.")
     parser.add_argument(
         "--no-autopilot",
         action="store_true",
-        help="Keep the Chrome extension for browser tools only: relay every message to Neon through the clipboard.",
+        help="Keep the Chrome extension for browser tools only: relay every message to the chat through the clipboard.",
     )
     parser.add_argument(
         "--max-auto-turns",
         type=int,
         default=DEFAULT_MAX_AUTO_TURNS,
         metavar="N",
-        help=f"Pause the Gemini autopilot after N tool-result turns in a row without you (default {DEFAULT_MAX_AUTO_TURNS}).",
+        help=f"Pause the browser autopilot after N tool-result turns in a row without you (default {DEFAULT_MAX_AUTO_TURNS}).",
     )
     parser.add_argument(
         "--bridge-allow-origin",
@@ -1002,6 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdio_utf8()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if not args.chat_url and any((args.composer_selector, args.reply_selector, args.send_selector, args.busy_selector, args.user_selector)):
+        parser.error("Chat UI selectors require --chat-url.")
     return run_interactive_relay(args)
 
 

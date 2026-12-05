@@ -116,12 +116,14 @@ class BrowserBridge:
         port: int = DEFAULT_BRIDGE_PORT,
         host: str = "127.0.0.1",
         allowed_origins: set[str] | frozenset[str] | None = None,
-        server_name: str = "gemini-cli",
+        server_name: str = "web-ai-cli",
+        chat_provider: str = "gemini",
     ) -> None:
         self.host = host
         self.port = port
         self.allowed_origins = frozenset(allowed_origins or {extension_origin(DEFAULT_EXTENSION_ID)})
         self.server_name = server_name
+        self.chat_provider = chat_provider
         self.last_picked: dict[str, Any] | None = None
 
         self._lock = threading.Lock()
@@ -212,7 +214,7 @@ class BrowserBridge:
             if conn is None:
                 raise BridgeNotConnected(
                     f"The Chrome extension is not connected to gemini-cli's browser bridge ({self.url}). "
-                    "Ask the user to make sure the Win-Gemini Bridge extension is installed and enabled "
+                    "Ask the user to make sure the Web AI CLI Bridge extension is installed and enabled "
                     "(load it unpacked from the repo's chrome-extension/ folder) and to click its toolbar icon "
                     "to reconnect."
                 )
@@ -278,6 +280,7 @@ class BrowserBridge:
                     "type": "welcome",
                     "protocol": BRIDGE_PROTOCOL,
                     "server": self.server_name,
+                    "chat_provider": self.chat_provider,
                     "version": __version__,
                 },
             )
@@ -335,8 +338,8 @@ class BrowserBridge:
             if msg.get("event") == "element_picked":
                 self.last_picked = data
                 self._events.put(BridgeEvent("element_picked", data))
-            elif msg.get("event") == "neon_reply":
-                self._events.put(BridgeEvent("neon_reply", data))
+            elif (self.chat_provider, msg.get("event")) in (("gemini", "neon_reply"), ("web", "chat_reply")):
+                self._events.put(BridgeEvent(msg["event"], data))
 
     def _resolve(self, msg: dict[str, Any]) -> None:
         with self._lock:

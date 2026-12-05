@@ -12,6 +12,7 @@ import {
   PROBE_PATH,
   errorMessage,
 } from './shared.js';
+import { deliverToChat } from './web-chat.js';
 
 const INSPECTOR_FILE = 'src/inspector.js';
 const NEON_FILE = 'src/neon.js';
@@ -131,7 +132,7 @@ function onSocketMessage(socket, raw) {
       socket.close(CLOSE_PROTOCOL_MISMATCH, 'protocol mismatch');
       return;
     }
-    link.server = { name: msg.server, version: msg.version };
+    link.server = { name: msg.server, version: msg.version, provider: msg.chat_provider ?? 'gemini' };
     link.retryDelay = 1000;
     setState('connected', `Connected to ${msg.server} ${msg.version} on port ${link.port}.`);
     flushHeldReplies();
@@ -165,6 +166,7 @@ function onSocketClose(socket, event) {
 function forgetSocket() {
   link.socket = null;
   link.server = null;
+  pendingChat = null;
   clearInterval(link.keepAlive);
   if (pick?.origin === 'request') cancelPick('gemini-cli disconnected.');
 }
@@ -218,7 +220,7 @@ function refreshStatus() {
   const text = pick ? 'PICK' : link.state === 'connected' ? 'ON' : '';
   chrome.action.setBadgeText({ text });
   chrome.action.setBadgeBackgroundColor({ color: pick ? '#b45309' : '#15803d' });
-  chrome.action.setTitle({ title: `Win-Gemini Bridge: ${link.detail}` });
+  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${link.detail}` });
   // Rejects when no popup is open to receive it; that is fine.
   chrome.runtime.sendMessage({ type: MSG.status, status: statusSnapshot() }).catch(() => {});
 }
@@ -226,7 +228,7 @@ function refreshStatus() {
 function flashBadgeError(message) {
   chrome.action.setBadgeText({ text: '!' });
   chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
-  chrome.action.setTitle({ title: `Win-Gemini Bridge: ${message}` });
+  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${message}` });
   setTimeout(refreshStatus, 4000);
 }
 
@@ -238,6 +240,7 @@ const METHODS = {
   'dom.inspect': (params) => runInTab(params.tab_id, 'inspect', params),
   'dom.pick': (params) => requestPick(params),
   'neon.send': (params) => neonSend(params),
+  'chat.send': (params) => webChatSend(params),
   'neon.status': () => neonStatus(),
 };
 
@@ -328,6 +331,48 @@ function stopPickerIn(tabId) {
 const MAX_SEND_TIMEOUT_MS = 10 * 60_000;
 const HELD_REPLY_TTL_MS = 30_000;
 const heldReplies = []; // finished replies that arrived while the socket to gemini-cli was still opening
+let pendingChat = null;
+
+async function webChatSend(params) {
+  const url = new URL(params.url);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || link.server?.provider !== 'web') {
+    throw new Error('Select an HTTP or HTTPS chat URL in the CLI.');
+  }
+  let tab;
+  if (params.new_chat) {
+    pendingChat = null;
+    tab = await chrome.tabs.create({ url: url.href, active: true });
+    const deadline = Date.now() + 20000;
+    do {
+      tab = await chrome.tabs.get(tab.id);
+      if (tab.status === 'complete' && tab.url === url.href) break;
+      if (Date.now() >= deadline) throw new Error('The chat URL did not load. Use the final signed-in URL.');
+      await new Promise(resolve => setTimeout(resolve, 200));
+    } while (true);
+  } else {
+    if (!Number.isInteger(params.tab_id)) throw new Error('Open a relay chat first with [b].');
+    tab = await chrome.tabs.get(params.tab_id);
+    if (!tab.url || new URL(tab.url).origin !== url.origin || tab.url !== params.chat_path) {
+      throw new Error('The selected tab now shows a different chat.');
+    }
+    await chrome.tabs.update(tab.id, { active: true });
+  }
+  const delivery = { id: params.delivery_id, tab: tab.id, origin: url.origin };
+  if (params.submit) pendingChat = delivery;
+  try {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, func: deliverToChat,
+      args: [{ url: tab.url, text: params.text, selectors: params.selectors || {}, submit: params.submit,
+        new_chat: Boolean(params.new_chat), delivery_id: delivery.id }],
+    });
+    if (!injection?.result || injection.result.error) throw new Error(injection?.result?.error || 'Check the chat draft and selectors.');
+    delivery.documentId = injection.documentId;
+    return { ...injection.result, tab: tabSummary(tab) };
+  } catch (error) {
+    if (pendingChat === delivery) pendingChat = null;
+    throw error;
+  }
+}
 
 function isGeminiUrl(url) {
   return typeof url === 'string' && url.startsWith(`${GEMINI_ORIGIN}/`);
@@ -470,7 +515,7 @@ function forwardReply(tab, reply) {
 function flushHeldReplies() {
   while (heldReplies.length) {
     const data = heldReplies.shift();
-    if (Date.now() - data.finished_at <= HELD_REPLY_TTL_MS) send({ type: 'event', event: 'neon_reply', data });
+    if (link.server?.provider === 'gemini' && Date.now() - data.finished_at <= HELD_REPLY_TTL_MS) send({ type: 'event', event: 'neon_reply', data });
   }
 }
 
@@ -653,7 +698,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return undefined;
   }
   if (msg?.type === MSG.neonReply && sender.tab && isGeminiUrl(sender.tab.url)) {
-    forwardReply(sender.tab, msg.reply);
+    if (!link.server || link.server.provider === 'gemini') forwardReply(sender.tab, msg.reply);
+    return undefined;
+  }
+  if (msg?.type === 'wg:chat-reply') {
+    if (link.server?.provider === 'web' && pendingChat && sender.frameId === 0 &&
+        msg.delivery_id === pendingChat.id && sender.tab?.id === pendingChat.tab &&
+        sender.origin === pendingChat.origin && sender.documentId === pendingChat.documentId &&
+        msg.chat_path === sender.tab.url) {
+      pendingChat = null;
+      send({ type: 'event', event: 'chat_reply', data: {
+        tab: tabSummary(sender.tab), chat_path: msg.chat_path, delivery_id: msg.delivery_id,
+        text: msg.text, code_blocks: msg.code_blocks, finished_at: Date.now(),
+      } });
+    }
     return undefined;
   }
   if (msg?.type === MSG.wake) {

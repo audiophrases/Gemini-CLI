@@ -1,11 +1,4 @@
-"""Gemini autopilot: relay messages typed into the Gemini chat, and Neon's replies heard, through the extension.
-
-Without it the user carries every message by hand: gemini-cli copies a prompt, the user pastes it into
-Gemini, then copies Neon's JSON back. With the Win-Gemini Bridge extension (0.2 or later) connected,
-gemini-cli types its messages into the chat itself (bridge method ``neon.send``) and the extension reports
-each finished reply of a relay conversation (``neon_reply`` events). The clipboard stays the fallback
-whenever the extension or a Gemini tab is missing.
-"""
+"""Browser delivery for opt-in web chat and Gemini sessions."""
 
 from __future__ import annotations
 
@@ -13,6 +6,7 @@ import base64
 import hashlib
 import re
 import time
+from uuid import uuid4
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +14,7 @@ from typing import Any
 from .bridge import BridgeError, BrowserBridge
 
 NEON_FEATURE = "neon"
+WEB_CHAT_FEATURE = "web_chat"
 IMAGE_FEATURE = "neon_images"
 MAX_IMAGE_BATCH_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_AUTO_TURNS = 30
@@ -57,18 +52,25 @@ def reply_to_relay_text(data: dict[str, Any]) -> str:
     return "\n\n".join([*blocks, text]) if blocks else text
 
 
-class GeminiAutopilot:
-    """Sends relay messages through the extension and remembers which Gemini chat the relay lives in."""
+class ChatAutopilot:
+    """Route messages to the browser provider selected for this session."""
 
     def __init__(
         self,
         bridge: BrowserBridge | None,
         *,
+        provider: str = "clipboard",
+        chat_url: str | None = None,
+        selectors: dict[str, str] | None = None,
         enabled: bool = True,
         max_auto_turns: int = DEFAULT_MAX_AUTO_TURNS,
     ) -> None:
         self.bridge = bridge
-        self.enabled = enabled
+        self.provider = provider
+        self.chat_url = chat_url
+        self.selectors = selectors or {}
+        self.pending_delivery: str | None = None
+        self.enabled = enabled and provider != "clipboard"
         self.max_auto_turns = max_auto_turns
         self.auto_turns = 0  # messages sent in a row without the user stepping in
         self.tab_id: int | None = None
@@ -79,8 +81,10 @@ class GeminiAutopilot:
 
     @property
     def available(self) -> bool:
-        """The connected extension can drive the Gemini chat."""
-        return self.bridge is not None and self.bridge.is_connected and self.bridge.supports(NEON_FEATURE)
+        """The connected extension supports the selected chat adapter."""
+        if self.provider == "clipboard" or self.bridge is None or not self.bridge.is_connected:
+            return False
+        return self.bridge.supports(WEB_CHAT_FEATURE if self.provider == "web" else NEON_FEATURE)
 
     @property
     def active(self) -> bool:
@@ -88,7 +92,14 @@ class GeminiAutopilot:
 
     @property
     def extension_too_old(self) -> bool:
-        return self.bridge is not None and self.bridge.is_connected and not self.bridge.supports(NEON_FEATURE)
+        return self.provider != "clipboard" and self.bridge is not None and self.bridge.is_connected and not self.available
+
+    def accepts_reply(self, data: dict[str, Any]) -> bool:
+        if self.provider == "web":
+            tab = data.get("tab")
+            return (isinstance(tab, dict) and data.get("provider") == "web" and self.pending_delivery is not None
+                    and data.get("delivery_id") == self.pending_delivery and tab.get("id") == self.tab_id)
+        return self.provider == "gemini" and data.get("provider", "gemini") == "gemini"
 
     def send(
         self,
@@ -105,10 +116,24 @@ class GeminiAutopilot:
         """
         if self.bridge is None:
             raise BridgeError("The Chrome bridge is off.")
+        if not self.active:
+            raise BridgeError("The selected browser adapter is unavailable.")
         params: dict[str, Any] = {"text": text, "submit": submit, "timeout_ms": int(timeout * 1000)}
+        if self.provider == "web":
+            if new_chat or submit:
+                self.pending_delivery = None
+            if new_chat:
+                self.tab_id = None
+                self.chat_path = None
+                self.tab_title = ""
+            if not new_chat and self.tab_id is None:
+                raise BridgeError("Press [b] to open a relay chat at the selected URL.")
+            if images:
+                raise BridgeError("Paste the image previews into the selected chat with the clipboard controls.")
+            params.update(url=self.chat_url, selectors=self.selectors, delivery_id=uuid4().hex)
         if images:
             if not self.bridge.supports(IMAGE_FEATURE):
-                raise BridgeError("Reload the updated Win-Gemini Bridge extension to send image previews.")
+                raise BridgeError("Reload the updated Web AI CLI Bridge extension to send image previews.")
             attachments = []
             remaining = MAX_IMAGE_BATCH_BYTES
             for path in images:
@@ -129,9 +154,10 @@ class GeminiAutopilot:
             if self.chat_path:
                 params["chat_path"] = self.chat_path
         # The extension waits for Gemini to finish any answer in progress before typing, within `timeout`.
-        result = self.bridge.request("neon.send", params, timeout=timeout + 45)
+        method = "chat.send" if self.provider == "web" else "neon.send"
+        result = self.bridge.request(method, params, timeout=timeout + 45)
         if not isinstance(result, dict) or result.get("submitted") is not submit:
-            raise BridgeError("The Gemini tab did not confirm the requested draft or submission.")
+            raise BridgeError("The chat tab did not confirm the requested draft or submission.")
         if images and result.get("image_count") != len(images):
             raise BridgeError("The Gemini tab did not confirm the requested image previews.")
         tab = result.get("tab") if isinstance(result.get("tab"), dict) else {}
@@ -143,10 +169,13 @@ class GeminiAutopilot:
         )
         if receipt.submitted and receipt.tab_id is not None:
             self.tab_id, self.tab_title, self.chat_path = receipt.tab_id, receipt.title, receipt.chat_path or None
+            if self.provider == "web":
+                self.pending_delivery = params["delivery_id"]
         return receipt
 
     def note_reply(self, data: dict[str, Any]) -> None:
         """Follow the chat a reply came from, so the answer to it goes back to the same conversation."""
+        self.pending_delivery = None
         tab = data.get("tab") if isinstance(data.get("tab"), dict) else {}
         if isinstance(tab.get("id"), int):
             self.tab_id = tab["id"]
@@ -177,3 +206,10 @@ class GeminiAutopilot:
             return True
         self._recent_batches[key] = (source, now)
         return False
+
+
+class GeminiAutopilot(ChatAutopilot):
+    """Compatibility entry point for callers explicitly selecting the Gemini adapter."""
+
+    def __init__(self, bridge: BrowserBridge | None, *, enabled: bool = True, max_auto_turns: int = DEFAULT_MAX_AUTO_TURNS):
+        super().__init__(bridge, provider="gemini", enabled=enabled, max_auto_turns=max_auto_turns)

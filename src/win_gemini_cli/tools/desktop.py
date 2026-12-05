@@ -296,7 +296,7 @@ def handle_win_screenshot(args: dict[str, Any], ctx: ExecutionContext) -> ToolEx
         ok=True,
         output=(
             f"Captured {label} ({img.width}x{img.height} px) -> {out_path.as_posix()}\n"
-            "Tip: In the CLI, press [i] to copy this PNG image onto the clipboard if you want to paste it into Gemini Neon."
+            "Press [i] in the CLI to copy this PNG and paste it into your chat."
         ),
         artifacts=[str(out_path)],
     )

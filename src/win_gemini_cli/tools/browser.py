@@ -1,4 +1,4 @@
-"""Chrome DOM inspection tools, served by the Win-Gemini Bridge extension over the localhost bridge."""
+"""Chrome DOM inspection tools, served by the Web AI CLI Bridge extension over the localhost bridge."""
 
 from __future__ import annotations
 

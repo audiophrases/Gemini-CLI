@@ -1,7 +1,7 @@
 [project]
 name = "win-gemini-cli"
-version = "0.3.0"
-description = "Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com)"
+version = "0.4.0"
+description = "Use local Windows tools from a web chat through the clipboard or Chrome."
 authors = [
     { name = "audiophrases", email = "emonfor3@xtec.cat" }
 ]

@@ -187,7 +187,7 @@ set "EXT_DIR=%PROJ_DIR%\chrome-extension"
 if not exist "%EXT_DIR%\manifest.json" goto extension_done
 echo.
 echo ------------------------------------------------------------
-echo   Chrome extension ^(Win-Gemini Bridge^)
+echo   Chrome extension ^(Web AI CLI Bridge^)
 echo ------------------------------------------------------------
 if "%DO_GIT_PULL%"=="1" goto extension_update
 if "%DO_UPGRADE%"=="1" goto extension_update

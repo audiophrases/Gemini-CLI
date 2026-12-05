@@ -14,7 +14,7 @@ from PIL import Image
 from websockets.sync.client import connect
 
 from win_gemini_cli import cli, clipboard
-from win_gemini_cli.autopilot import GeminiAutopilot, reply_to_relay_text
+from win_gemini_cli.autopilot import ChatAutopilot, GeminiAutopilot, reply_to_relay_text
 from win_gemini_cli.bridge import BRIDGE_PROTOCOL, BridgeError, BrowserBridge
 from win_gemini_cli.models import ApprovalMode, ExecutionContext
 from win_gemini_cli.protocol import parse_relay_message
@@ -42,6 +42,8 @@ def _reply(text: str = "", code: str | None = None, **extra: Any) -> dict[str, A
 
 class FakeNeonBridge:
     """Stands in for a connected extension 0.2+ (feature "neon")."""
+
+    url = "ws://127.0.0.1:17337"
 
     def __init__(self, fail: str | None = None, features: tuple[str, ...] = ("neon",)) -> None:
         self.fail = fail
@@ -142,6 +144,48 @@ def test_autopilot_needs_a_connected_extension_with_the_neon_feature():
     assert not GeminiAutopilot(FakeNeonBridge(), enabled=False).active
 
 
+def test_default_watch_session_uses_clipboard_even_with_extension(tmp_path, clipboard_spy, monkeypatch):
+    bridge = FakeNeonBridge(features=("neon", "web_chat"))
+    args = cli.build_arg_parser().parse_args(["--task", "Check my files"])
+    ctx = ExecutionContext(tmp_path, tmp_path, tmp_path, bridge=bridge)
+
+    def check_session(session):
+        assert not session.autopilot.enabled
+        cli._handle_command_action("g", session)
+        cli._handle_chat_reply(session, _reply("unselected", CALL_JSON))
+        assert not session.autopilot.active and session.runner.total_calls == 0
+        return 0
+
+    monkeypatch.setattr(cli, "_relay_commands", check_session)
+    assert cli._run_relay_session(args, ctx, ApprovalMode.TIERED, [], True) == 0
+    assert len(clipboard_spy) == 1 and "Check my files" in clipboard_spy[0]
+    assert not bridge.sent
+
+
+def test_web_target_requires_current_delivery_and_capability():
+    url = "https://local.example/chat"
+    old = ChatAutopilot(FakeNeonBridge(), provider="web", chat_url=url)
+    assert not old.available and old.extension_too_old
+    ap = ChatAutopilot(FakeNeonBridge(features=("web_chat",)), provider="web", chat_url=url)
+    ap.tab_id, ap.pending_delivery = 7, "current"
+    reply = {"provider": "web", "tab": {"id": 7}, "delivery_id": "current"}
+    assert ap.accepts_reply(reply)
+    for different in ({"provider": "gemini"}, {"tab": {"id": 8}}, {"delivery_id": "previous"}):
+        assert not ap.accepts_reply({**reply, **different})
+    ap.note_reply(reply)
+    assert not ap.accepts_reply(reply)
+
+
+def test_chat_command_line_requires_an_unambiguous_web_target():
+    parser = cli.build_arg_parser()
+    assert cli._chat_provider(parser.parse_args(["--gemini"])) == "gemini"
+    assert cli._chat_provider(parser.parse_args(["--chat-url", "http://localhost:3000/"])) == "web"
+    for argv in (["--gemini", "--chat-url", "https://example.test/"], ["--chat-url", "file:///local"],
+                 ["--chat-url", "https://user:pass@example.test/"], ["--reply-selector", ".reply"]):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+
 def test_unconfirmed_submission_keeps_a_clipboard_copy(tmp_path, clipboard_spy, monkeypatch):
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge)
@@ -184,7 +228,7 @@ def test_reply_from_gemini_runs_tools_and_types_the_result_back(tmp_path: Path, 
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge)
 
-    cli._handle_neon_reply(session, _reply("Let me look.", CALL_JSON))
+    cli._handle_chat_reply(session, _reply("Let me look.", CALL_JSON))
 
     assert len(bridge.sent) == 1
     sent = bridge.sent[0]
@@ -208,9 +252,9 @@ def test_reply_from_gemini_runs_tools_and_types_the_result_back(tmp_path: Path, 
 def test_final_answer_is_shown_and_nothing_is_sent(tmp_path: Path, clipboard_spy: list[str], capsys):
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge)
-    cli._handle_neon_reply(session, _reply("The repo has 3 files [/bold] and a README."))
+    cli._handle_chat_reply(session, _reply("The repo has 3 files [/bold] and a README."))
     out = capsys.readouterr().out
-    assert "The repo has 3 files [/bold] and a README." in out and "Neon is done" in out
+    assert "The repo has 3 files [/bold] and a README." in out and "Reply complete" in out
     assert bridge.sent == [] and clipboard_spy == []
 
 
@@ -227,7 +271,7 @@ def test_image_view_approval_delivery_and_clipboard(tmp_path, clipboard_spy, mon
 
     monkeypatch.setattr(cli, "_prompt_confirmation", confirm)
     call = json.dumps({"tool_calls": [{"tool": "image_view", "args": {"path": "lesson.png"}}]})
-    cli._handle_neon_reply(session, _reply(code=call))
+    cli._handle_chat_reply(session, _reply(code=call))
     assert approvals == ["image_view"]
     if not approve:
         assert not session.runner.last_artifacts
@@ -239,7 +283,7 @@ def test_image_view_approval_delivery_and_clipboard(tmp_path, clipboard_spy, mon
             assert decoded.size == (9, 7) and decoded.format == "JPEG"
         assert img["name"] in sent["text"] and img["data"] not in sent["text"]
         assert img["data"] not in session.runner.log_path.read_text(encoding="utf-8")
-        cli._handle_neon_reply(session, _reply(code=CALL_JSON))
+        cli._handle_chat_reply(session, _reply(code=CALL_JSON))
         assert "images" not in bridge.sent[-1]
     else:
         assert not bridge.sent and "lesson.png" in clipboard_spy[-1]
@@ -254,16 +298,16 @@ def test_image_view_approval_delivery_and_clipboard(tmp_path, clipboard_spy, mon
 def test_replies_are_ignored_when_stale_or_with_the_autopilot_off(tmp_path: Path, clipboard_spy: list[str]):
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge)
-    cli._handle_neon_reply(session, _reply("x", CALL_JSON, finished_at=1000))
+    cli._handle_chat_reply(session, _reply("x", CALL_JSON, finished_at=1000))
     session.autopilot.enabled = False
-    cli._handle_neon_reply(session, _reply("x", CALL_JSON))
+    cli._handle_chat_reply(session, _reply("x", CALL_JSON))
     assert session.runner.total_calls == 0 and bridge.sent == []
 
 
 def test_send_failure_falls_back_to_the_clipboard(tmp_path: Path, clipboard_spy: list[str], capsys):
     bridge = FakeNeonBridge(fail="The Gemini tab gemini-cli was using now shows a different chat.")
     session = _session(tmp_path, bridge)
-    cli._handle_neon_reply(session, _reply("", CALL_JSON))
+    cli._handle_chat_reply(session, _reply("", CALL_JSON))
     assert len(bridge.sent) == 1
     assert len(clipboard_spy) == 1 and "win-gemini-ok" in clipboard_spy[0]
     out = capsys.readouterr().out
@@ -275,12 +319,12 @@ def test_malformed_json_gets_a_few_automatic_corrections_then_the_clipboard(tmp_
     session = _session(tmp_path, bridge)
     broken = '{"protocol": "win-gemini-relay/v1", "tool_calls": [{"id": "c1", "tool": "fs_read", "args": {"path": }}]}'
     for attempt in range(cli.MAX_AUTO_PARSE_RETRIES + 1):
-        cli._handle_neon_reply(session, _reply(f"try {attempt}", broken, turn_id=f"t{attempt}"))
+        cli._handle_chat_reply(session, _reply(f"try {attempt}", broken, turn_id=f"t{attempt}"))
     assert len(bridge.sent) == cli.MAX_AUTO_PARSE_RETRIES
     assert all(s["text"].startswith("[RELAY PARSE ERROR") for s in bridge.sent)
     assert len(clipboard_spy) == 1 and clipboard_spy[0].startswith("[RELAY PARSE ERROR")
 
-    cli._handle_neon_reply(session, _reply("fixed", CALL_JSON))  # a good reply resets the count
+    cli._handle_chat_reply(session, _reply("fixed", CALL_JSON))  # a good reply resets the count
     assert session.parse_errors_in_row == 0
 
 
@@ -288,7 +332,7 @@ def test_autopilot_pauses_after_max_turns_and_g_resumes(tmp_path: Path, clipboar
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge, max_auto_turns=2)
     for n in range(3):
-        cli._handle_neon_reply(session, _reply("", CALL_JSON.replace("hello.txt", f"hello.txt?{n}")))
+        cli._handle_chat_reply(session, _reply("", CALL_JSON.replace("hello.txt", f"hello.txt?{n}")))
     assert len(bridge.sent) == 2
     assert not session.autopilot.enabled
     assert len(clipboard_spy) == 1 and session.held_outbound is not None

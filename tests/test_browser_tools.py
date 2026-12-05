@@ -284,4 +284,4 @@ def test_js_constants_match_python():
     # neon.js is a classic content script, so it repeats these instead of importing shared.js.
     assert f"MSG_REPLY = '{messages['neonReply']}'" in neon
     assert f"MSG_WAKE = '{messages['wake']}'" in neon
-    assert f"FEATURES = ['{NEON_FEATURE}', '{IMAGE_FEATURE}']" in shared
+    assert f"FEATURES = ['{NEON_FEATURE}', '{IMAGE_FEATURE}', 'web_chat']" in shared

@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light dark">
-  <title>Win-Gemini Bridge</title>
+  <title>Web AI CLI Bridge</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <header class="head">
     <img src="../icons/icon32.png" alt="" width="20" height="20">
-    <h1>Win-Gemini Bridge</h1>
+    <h1>Web AI CLI Bridge</h1>
     <span class="version" id="version"></span>
   </header>
 
@@ -34,7 +34,7 @@
     <p class="picked-text" id="picked-text"></p>
     <div class="row">
       <button type="button" id="copy-selector">Copy selector</button>
-      <button type="button" id="send-picked">Send to gemini-cli</button>
+      <button type="button" id="send-picked">Send to web-ai-cli</button>
       <span class="sent" id="picked-sent"></span>
     </div>
   </section>
@@ -42,12 +42,12 @@
   <details class="settings">
     <summary>Connection</summary>
     <form class="row" id="port-form">
-      <label for="port">gemini-cli port</label>
+      <label for="port">web-ai-cli port</label>
       <input id="port" type="number" min="1" max="65535" required>
       <button type="submit">Save</button>
       <button type="button" id="reconnect">Reconnect</button>
     </form>
-    <p class="hint">Run <code>gemini-cli</code> in a terminal. It listens on 127.0.0.1; match its <code>--bridge-port</code> if you changed it.</p>
+    <p class="hint">Run <code>web-ai-cli</code> in a terminal. It listens on 127.0.0.1; match its <code>--bridge-port</code> if you changed it.</p>
   </details>
 
   <script type="module" src="popup.js"></script>

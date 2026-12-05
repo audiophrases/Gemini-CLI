@@ -1,4 +1,4 @@
-// Injected on demand by the Win-Gemini Bridge service worker into a tab's top frame (isolated world).
+// Injected on demand by the Web AI CLI Bridge service worker into a tab's top frame (isolated world).
 // Defines globalThis.__winGeminiInspector.run(command, params) once per page and extension version;
 // re-injection is a no-op. Everything returned is structured-cloneable and has secrets (passwords,
 // hidden fields, tokens, script bodies) redacted before it leaves the page.
