@@ -135,7 +135,14 @@ dialog h2 { font-size: 1.35rem }dialog p { color: var(--muted); margin: 9px 0 16
 .chat-delivery { margin-left: auto; font-size: .78rem; color: var(--muted); text-align: right; min-width: 0 }
 .chat-delivery::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #e2a73a; margin-right: 7px; vertical-align: 1px }
 .chat-delivery.browser::before { background: #3bb383 }
-.chat-delivery + .small-tool { margin-left: 4px }
+#chat-new { margin-left: 4px }
+.mode-pick { display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: 10px; padding: 0 3px 0 8px; border: 1px solid var(--line); border-radius: 7px; background: white; color: #3d4b63; font-size: .8rem }
+.mode-pick .icon { width: 15px; height: 15px; color: #6a7d9c }
+.mode-pick select { border: 0; background: transparent; font: inherit; color: inherit; padding: 6px 2px; cursor: pointer; max-width: 230px }
+.mode-pick select:focus-visible { outline: 2px solid #5b85ea; outline-offset: 2px }
+.mode-pick.auto { border-color: #e2b45c; background: #fff7e6; color: #7a5200 }
+.mode-pick.auto .icon { color: #b07a10 }
+.nav-count.attention { background: #e2a73a; color: #2b1d00; font-weight: 700 }
 #chat-log { flex: 1; overflow: auto; padding: 20px clamp(14px,2.5vw,32px); display: flex; flex-direction: column; gap: 14px; background: #fbfcfe }
 .msg { max-width: min(780px, 88%); white-space: pre-wrap; overflow-wrap: anywhere; font-size: .9rem; line-height: 1.5 }
 .msg-body { padding: 10px 14px; border-radius: 12px }
@@ -156,7 +163,30 @@ dialog h2 { font-size: 1.35rem }dialog p { color: var(--muted); margin: 9px 0 16
 .tool-calls li { display: flex; gap: 8px; align-items: baseline; min-width: 0 }
 .tool-calls .args { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 }
 .tool-time { color: var(--muted); flex: none }
-.tool-status { font-weight: 600; flex: none }.tool-status.ok { color: #1d7a4b }.tool-status.error { color: #b03847 }.tool-status.denied { color: #966300 }.tool-status.running { color: #4a64b0 }
+.tool-status { font-weight: 600; flex: none }.tool-status.ok { color: #1d7a4b }.tool-status.error { color: #b03847 }.tool-status.denied { color: #966300 }.tool-status.running { color: #4a64b0 }.tool-status.pending { color: #8a96a8 }
+.msg.approval { align-self: flex-start; width: min(780px, 88%); white-space: normal }
+.msg.approval .msg-body { background: white; border: 1px solid #cfd8e6; border-left: 3px solid #8a9ab5; padding: 10px 14px }
+.msg.approval.waiting .msg-body { border-color: #e6c57f; border-left-color: #d39a2c; background: #fffcf4; box-shadow: 0 2px 10px #b07a1014 }
+.msg.approval.danger .msg-body { border-left-color: #b23a48 }
+.approval-head { display: flex; align-items: center; gap: 8px; font-size: .86rem; min-width: 0 }
+.approval-head .icon { width: 16px; color: #6a7d9c }
+.msg.approval.waiting .approval-head .icon { color: #b07a10 }
+.approval-head strong { font: 600 .84rem var(--mono); overflow-wrap: anywhere }
+.risk { font: 650 .66rem/1 var(--mono); padding: 4px 6px; border-radius: 5px; letter-spacing: .03em; flex: none }
+.risk.read { background: #e3f4ea; color: #1d7a4b }.risk.write { background: #fdf1d8; color: #8a5a00 }.risk.desktop { background: #e0f3f7; color: #1f6c7c }.risk.exec { background: #fbe3e6; color: #a23744 }
+.approval-count { margin-left: auto; font-size: .74rem; color: var(--muted); flex: none }
+.approval-reasons { margin: 8px 0 0; padding-left: 18px; color: #a23744; font-size: .8rem }
+.approval-preview, .approval-args { margin: 8px 0 0; max-height: 300px; overflow: auto; font: .76rem/1.5 var(--mono); background: #f6f8fc; border: 1px solid var(--line); border-radius: 7px; white-space: pre; color: #2d394e }
+.approval-args { padding: 8px 10px }
+.approval-preview { padding: 6px 0 }
+.approval-preview span { display: block; padding: 0 10px; min-height: 1.5em }
+.approval-preview .add { background: #e6f6ec; color: #17603b }.approval-preview .del { background: #fdeced; color: #8f2a36 }.approval-preview .hunk { color: #4a64b0 }.approval-preview .meta { color: var(--muted) }
+.approval-details { margin-top: 8px; font-size: .8rem }
+.approval-details summary { cursor: pointer; color: var(--muted); width: fit-content }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px }
+.approval-actions button { min-height: 33px; font-size: .82rem }
+.approval-actions .deny { margin-left: auto }
+.approval-hint { font-size: .8rem; color: var(--muted); flex-basis: 100% }
 .msg.notice { align-self: center; max-width: 92%; text-align: center; font-size: .78rem; color: var(--muted) }
 .chat-empty { margin: auto; text-align: center; color: var(--muted); display: grid; justify-items: center; gap: 6px; max-width: 420px; font-size: .88rem }
 .chat-empty > .icon { width: 36px; height: 36px; color: #637eb0 }.chat-empty strong { color: #20283a; font-size: .95rem }
@@ -166,5 +196,5 @@ dialog h2 { font-size: 1.35rem }dialog p { color: var(--muted); margin: 9px 0 16
 dl { display: grid; grid-template-columns: 1fr auto; gap: 10px; font-size: .85rem }dd { margin: 0 }kbd { background: #f4f6fb; border: 1px solid #d5dce6; border-radius: 4px; padding: 2px 4px }
 @media (min-width: 1650px) { .page { padding-top: 42px }.panes { grid-template-columns: minmax(330px, .75fr) 2fr } }
 @media (max-width: 1060px) { body { grid-template-columns: 166px 1fr }.rail { padding: 0 9px }.page { padding: 23px 17px }.topbar { padding: 0 17px }.panes { gap: 10px; grid-template-columns: minmax(225px,.9fr) minmax(0,1.4fr) }.metric { padding: 12px }.metric-icon { width: 32px; height: 32px } }
-@media (max-width: 800px) { body { display: block }.rail { min-height: auto; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px }.brand { height: 52px;font-size: 1rem }.nav-group { margin: 0 }.rail-label,.rail-bottom,.nav-count { display: none }nav { display: flex }.rail button { min-height: 32px;font-size: .8rem }.rail .active { box-shadow: none }.topbar { height: 44px }.panes { height: max(450px,calc(100vh - 340px)) } }
-@media (max-width: 620px) { .brand { gap: 6px }.brand-icon { width: 25px;height: 25px }.rail button { padding: 5px 7px;gap: 5px }.rail button .icon { width: 14px }.page-heading { flex-wrap: wrap;gap: 12px }.page { padding: 17px 12px }.metric { padding: 9px 8px }.metric-icon { display:none }.metric-label { font-size: .75rem }.metric strong { font-size: 1.15rem }#metrics { gap: 6px;margin-bottom: 12px }.panes { height: auto;grid-template-columns: 1fr }.side-panel #list { max-height: 260px }.diff-panel { min-height: 300px;max-height: 70vh }#chat-view { height: calc(100vh - 230px); min-height: 420px }.chat-delivery { display: none }#chat-new { margin-left: auto }.msg,.msg.tool { max-width: 96%; width: auto }.diff-line { grid-template-columns: 28px 28px 16px 1fr } }
+@media (max-width: 800px) { body { display: block }.rail { min-height: auto; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 12px }.brand { height: 52px;font-size: 1rem }.nav-group { margin: 0 }.rail-label,.rail-bottom,.nav-count { display: none }nav { display: flex }.rail button { min-height: 32px;font-size: .8rem }.rail .active { box-shadow: none }.topbar { height: 44px }.panes { height: max(450px,calc(100vh - 340px)) }.nav-count.attention { display: inline-block } }
+@media (max-width: 620px) { .actions { flex-shrink: 1; justify-content: flex-start }.brand { gap: 6px }.brand-icon { width: 25px;height: 25px }.rail button { padding: 5px 7px;gap: 5px }.rail button .icon { width: 14px }.page-heading { flex-wrap: wrap;gap: 12px }.page { padding: 17px 12px }.metric { padding: 9px 8px }.metric-icon { display:none }.metric-label { font-size: .75rem }.metric strong { font-size: 1.15rem }#metrics { gap: 6px;margin-bottom: 12px }.panes { height: auto;grid-template-columns: 1fr }.side-panel #list { max-height: 260px }.diff-panel { min-height: 300px;max-height: 70vh }#chat-view { height: calc(100vh - 230px); min-height: 420px }.chat-delivery { display: none }.mode-pick { margin-left: auto }.mode-pick select { max-width: 150px }.msg,.msg.tool,.msg.approval { max-width: 96%; width: auto }.diff-line { grid-template-columns: 28px 28px 16px 1fr } }

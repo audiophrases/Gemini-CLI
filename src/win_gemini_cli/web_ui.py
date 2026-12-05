@@ -18,6 +18,7 @@ from .workspace import UPLOAD_BYTES, Workspace
 ASSETS = Path(__file__).with_name("ui_assets")
 STATIC_FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icons.svg": "icons.svg"}
 ACTION_BYTES = 64 * 1024
+CHAT_ROUTES = ("/api/chat", "/api/chat/approval", "/api/chat/mode")
 GIT_ERRORS = (ValueError, OSError, subprocess.SubprocessError)
 
 
@@ -90,7 +91,7 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object.")
         return data
 
-    def serve_chat(self, write: bool, query: dict):
+    def serve_chat(self, write: bool, path: str, query: dict):
         chat = self.server.chat
         if write:
             # Read the body even to refuse it: Windows resets a connection closed with unread data.
@@ -99,10 +100,21 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
                 return None
             if chat is None:
                 return self.respond(409, {"error": "Chat needs a relay session. Run web-ai-cli and press W."})
+            if path == "/api/chat/approval":
+                entry_id, decision = data.get("id"), data.get("decision")
+                if type(entry_id) is not int or not isinstance(decision, str):
+                    raise ValueError("Expected an answer to a tool call.")
+                chat.answer(entry_id, decision)
+                return self.respond(200, {"ok": True})
+            if path == "/api/chat/mode":
+                chat.change_mode(data.get("mode"))
+                return self.respond(200, {"ok": True})
             text, new_chat = data.get("text", ""), data.get("new_chat", False)
             if not isinstance(text, str) or not isinstance(new_chat, bool):
                 raise ValueError("Expected a chat message.")
             return self.respond(200, {"id": chat.submit(text, new_chat=new_chat)})
+        if path != "/api/chat":
+            return self.respond(404, {"error": "Unknown route."})
         if chat is None:
             return self.respond(200, {"available": False})
         try:
@@ -124,9 +136,9 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
                 asset = ASSETS / STATIC_FILES[url.path]
                 content_type = "text/javascript" if asset.suffix == ".js" else mimetypes.guess_type(asset.name)[0]
                 return self.respond(200, asset.read_bytes(), content_type or "application/octet-stream")
-            if url.path == "/api/chat":
+            if url.path in CHAT_ROUTES:
                 # The transcript has its own lock: polling it never waits behind a slow fetch or push.
-                return self.serve_chat(write, query)
+                return self.serve_chat(write, url.path, query)
             if workspace is None:
                 if not write and url.path == "/api/state":
                     root = self.server.root

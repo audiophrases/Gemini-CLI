@@ -19,6 +19,10 @@ from .safety import SafetyAssessment, assess_tool_call
 from .tools import get_tool_map
 
 ConfirmCallback = Callable[[ToolCall, ToolSpec, SafetyAssessment, int, int], str]
+# Called with the call's 1-based index: StartCallback right before a call runs (with whether the approval
+# policy required asking for it), FinishCallback with every outcome, including denied and unknown calls.
+StartCallback = Callable[[int, ToolCall, bool], None]
+FinishCallback = Callable[[int, ToolCallOutcome], None]
 
 
 class RelayRunner:
@@ -56,12 +60,19 @@ class RelayRunner:
         calls: list[ToolCall],
         confirm_fn: ConfirmCallback,
         thought: str | None = None,
+        on_start: StartCallback | None = None,
+        on_finish: FinishCallback | None = None,
     ) -> list[ToolCallOutcome]:
         """Run a batch of tool calls from one Neon turn, returning outcomes in order."""
         self.total_turns += 1
         outcomes: list[ToolCallOutcome] = []
         approve_remaining_safe = False
         batch_artifacts: list[str] = []
+
+        def finish(outcome: ToolCallOutcome) -> None:
+            outcomes.append(outcome)
+            if on_finish is not None:
+                on_finish(len(outcomes), outcome)
 
         for idx, call in enumerate(calls, start=1):
             self.total_calls += 1
@@ -75,7 +86,7 @@ class RelayRunner:
                     duration_ms=0,
                     output=f"Unknown tool '{call.tool}'. Available tools: {available}",
                 )
-                outcomes.append(outcome)
+                finish(outcome)
                 self._write_log(
                     {
                         "ts": datetime.now().isoformat(),
@@ -111,7 +122,7 @@ class RelayRunner:
                     duration_ms=0,
                     output="User denied execution of this tool call.",
                 )
-                outcomes.append(outcome)
+                finish(outcome)
                 self._write_log(
                     {
                         "ts": datetime.now().isoformat(),
@@ -124,6 +135,8 @@ class RelayRunner:
                 )
                 continue
 
+            if on_start is not None:
+                on_start(idx, call, assessment.requires_prompt)
             t0 = time.perf_counter()
             try:
                 res = spec.handler(call.args, self.ctx)
@@ -149,7 +162,7 @@ class RelayRunner:
                     output=f"Unhandled tool error ({type(exc).__name__}): {exc}",
                 )
 
-            outcomes.append(outcome)
+            finish(outcome)
             self._write_log(
                 {
                     "ts": datetime.now().isoformat(),

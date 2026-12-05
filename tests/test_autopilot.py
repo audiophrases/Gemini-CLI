@@ -7,6 +7,7 @@ import io
 import json
 import time
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import pytest
@@ -371,7 +372,9 @@ def test_user_commands_go_through_gemini(tmp_path: Path, clipboard_spy: list[str
 def test_web_ui_chat_records_the_conversation_and_delivers_messages(tmp_path: Path, clipboard_spy: list[str]):
     bridge = FakeNeonBridge()
     session = _session(tmp_path, bridge)
-    assert session.chat_log.snapshot()["status"] == {"delivery": "browser", "label": "Messages are typed into Gemini."}
+    status = session.chat_log.snapshot()["status"]
+    assert (status["delivery"], status["label"], status["mode"]) == ("browser", "Messages are typed into Gemini.", "tiered")
+    assert [mode for mode, _name, _note in status["modes"]] == ["tiered", "ask-all", "auto-safe", "auto"]
 
     task = session.chat_log.submit("read hello.txt")
     cli._deliver_web_messages(session)
@@ -401,14 +404,134 @@ def test_web_ui_chat_records_the_conversation_and_delivers_messages(tmp_path: Pa
     assert session.chat_log.snapshot()["entries"][-1]["state"] == "clipboard"
 
 
-def test_terminal_approvals_are_announced_in_the_web_ui_chat(tmp_path, clipboard_spy, monkeypatch):
+WRITE_CALL = json.dumps({"tool_calls": [{"tool": "fs_write", "args": {"path": "x.txt", "content": "fresh text"}}]})
+
+
+class FakeKeyboard:
+    """msvcrt for a terminal where ``keys`` are typed once the approval prompt is showing."""
+
+    def __init__(self, keys: str = "") -> None:
+        self.keys = list(keys)
+        self.checks = 0
+
+    def kbhit(self) -> bool:
+        self.checks += 1  # the first check is the flush before the prompt: nothing typed yet
+        return self.checks > 1 and bool(self.keys)
+
+    def getwch(self) -> str:
+        return self.keys.pop(0)
+
+
+def _answer_from_web(session: cli.RelaySession, decision: str, seen: list[dict]) -> Thread:
+    """Answer the first approval card from another thread, as the web UI's request handler does."""
+
+    def run() -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            entries = session.chat_log.snapshot()["entries"]
+            cards = [e for e in entries if e["role"] == "approval"]
+            if cards:
+                seen.extend(entries)
+                session.chat_log.answer(cards[0]["id"], decision)
+                return
+            time.sleep(0.01)
+
+    thread = Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_approval_cards_without_a_pollable_terminal_are_answered_there(tmp_path, clipboard_spy, monkeypatch):
     session = _session(tmp_path, FakeNeonBridge())
     monkeypatch.setattr(cli, "_prompt_confirmation", lambda *_: "no")
-    call = json.dumps({"tool_calls": [{"tool": "fs_write", "args": {"path": "x.txt", "content": "x"}}]})
-    cli._handle_chat_reply(session, _reply(code=call))
+    cli._handle_chat_reply(session, _reply(code=WRITE_CALL))
     tool, approval = session.chat_log.snapshot()["entries"]
-    assert approval["role"] == "notice" and "fs_write in the terminal" in approval["text"]
-    assert tool["calls"][0]["status"] == "denied"
+    assert approval["role"] == "approval" and approval["tool"] == "fs_write" and approval["risk"] == "write"
+    assert not approval["web"] and (approval["state"], approval["by"]) == ("no", "terminal")
+    assert '"x.txt"' in approval["args"] and approval["preview"] == "fresh text"
+    assert approval["options"] == ["yes", "no", "always"]
+    assert tool["state"] == "done" and tool["calls"][0]["status"] == "denied"
+    with pytest.raises(ValueError, match="already been answered"):
+        session.chat_log.answer(approval["id"], "yes")
+
+
+def test_the_web_ui_can_approve_while_the_terminal_waits(tmp_path, clipboard_spy, monkeypatch, capsys):
+    session = _session(tmp_path, FakeNeonBridge())
+    monkeypatch.setattr(cli, "msvcrt", FakeKeyboard())
+    monkeypatch.setattr(cli, "_web_approvals", lambda _session: True)
+    seen: list[dict] = []
+    thread = _answer_from_web(session, "yes", seen)
+    cli._handle_chat_reply(session, _reply(code=WRITE_CALL))
+    thread.join()
+    assert (tmp_path / "x.txt").read_text(encoding="utf-8") == "fresh text"
+    waiting_tool = next(e for e in seen if e["role"] == "tool")
+    assert waiting_tool["calls"][0]["status"] == "pending"  # the card appears before the call runs
+    tool, approval = session.chat_log.snapshot()["entries"]
+    assert approval["web"] and (approval["state"], approval["by"]) == ("yes", "web")
+    assert tool["calls"][0]["status"] == "ok"
+    assert "Answered in the web UI: approved." in capsys.readouterr().out
+
+
+def test_a_terminal_answer_closes_the_web_card(tmp_path, clipboard_spy, monkeypatch):
+    session = _session(tmp_path, FakeNeonBridge())
+    monkeypatch.setattr(cli, "msvcrt", FakeKeyboard("yx\x08\r"))  # "yx", Backspace, Enter
+    monkeypatch.setattr(cli, "_web_approvals", lambda _session: True)
+    cli._handle_chat_reply(session, _reply(code=WRITE_CALL))
+    approval = session.chat_log.snapshot()["entries"][1]
+    assert (approval["state"], approval["by"]) == ("yes", "terminal")
+    assert (tmp_path / "x.txt").exists()
+    with pytest.raises(ValueError, match="already been answered"):
+        session.chat_log.answer(approval["id"], "no")
+
+
+def test_the_web_ui_can_only_deny_a_high_risk_call(tmp_path, clipboard_spy, monkeypatch):
+    session = _session(tmp_path, FakeNeonBridge())
+    monkeypatch.setattr(cli, "msvcrt", FakeKeyboard())
+    monkeypatch.setattr(cli, "_web_approvals", lambda _session: True)
+    (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
+    call = json.dumps({"tool_calls": [{"tool": "fs_manage", "args": {"action": "delete", "source": "keep.txt", "permanent": True}}]})
+    seen: list[dict] = []
+    original_answer = session.chat_log.answer
+
+    def answer(entry_id: int, decision: str) -> None:
+        with pytest.raises(ValueError, match="only be approved in the terminal"):
+            original_answer(entry_id, "yes")
+        original_answer(entry_id, decision)
+
+    monkeypatch.setattr(session.chat_log, "answer", answer)
+    thread = _answer_from_web(session, "no", seen)
+    cli._handle_chat_reply(session, _reply(code=call))
+    thread.join()
+    approval = session.chat_log.snapshot()["entries"][1]
+    assert approval["high_danger"] and approval["options"] == ["no"]
+    assert (approval["state"], approval["by"]) == ("no", "web")
+    assert (tmp_path / "keep.txt").exists()
+
+
+def test_auto_mode_runs_calls_without_asking_unless_they_carry_a_warning(tmp_path, clipboard_spy, monkeypatch, capsys):
+    session = _session(tmp_path, FakeNeonBridge())
+    asked = []
+    monkeypatch.setattr(cli, "_prompt_confirmation", lambda call, *_: asked.append(call.tool) or "no")
+    session.chat_log.change_mode("auto")  # as the web UI's mode menu does
+    assert session.runner.mode is ApprovalMode.AUTO
+    cli._deliver_web_messages(session)  # the main loop reports the change in the terminal
+    assert "Approval mode: auto" in capsys.readouterr().out
+    cli._deliver_web_messages(session)
+    assert "Approval mode" not in capsys.readouterr().out  # reported once
+
+    cli._handle_chat_reply(session, _reply(code=WRITE_CALL))
+    assert asked == [] and (tmp_path / "x.txt").read_text(encoding="utf-8") == "fresh text"
+    assert "auto-run fs_write" in capsys.readouterr().out
+    risky = json.dumps({"tool_calls": [{"tool": "win_powershell", "args": {"command": "Remove-Item x.txt -Force"}}]})
+    cli._handle_chat_reply(session, _reply(code=risky, turn_id="t2"))
+    assert asked == ["win_powershell"] and (tmp_path / "x.txt").exists()
+
+    notices = [e["text"] for e in session.chat_log.snapshot()["entries"] if e["role"] == "notice"]
+    assert notices == ["Approval mode: Auto. Tool calls run without asking, except calls with a safety warning."]
+    with pytest.raises(ValueError, match="listed approval modes"):
+        session.chat_log.change_mode("yolo")
+    assert cli._handle_command_action("a", session)  # [a] cycles on from auto back to tiered
+    assert session.runner.mode is ApprovalMode.TIERED
 
 
 def test_manual_mode_main_keeps_the_clipboard_relay(tmp_path: Path, clipboard_spy: list[str], monkeypatch):

@@ -98,6 +98,9 @@ def assess_tool_call(
         requires_prompt = True
     elif mode == ApprovalMode.ASK_ALL:
         requires_prompt = True
+    elif mode == ApprovalMode.AUTO:
+        # Any warning (a push to main, a forced kill, ...) still asks; everything else runs.
+        requires_prompt = bool(reasons)
     elif mode == ApprovalMode.TIERED:
         if spec.risk == RiskLevel.READ:
             requires_prompt = False

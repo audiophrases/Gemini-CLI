@@ -3,7 +3,8 @@
 const $ = id => document.getElementById(id);
 const svgNS = "http://www.w3.org/2000/svg";
 const state = { repo: null, view: "tree", sourceView: "tree", selected: null, busy: false, pendingFiles: [], push: null, discard: null };
-const chat = { available: null, rev: 0, entries: new Map(), nodes: new Map(), status: {}, seen: 0, sending: false, timer: 0, polling: false };
+const chat = { available: null, rev: 0, entries: new Map(), nodes: new Map(), status: {}, seen: 0, sending: false, timer: 0, polling: false, waiting: 0, modeBusy: false };
+const pageTitle = document.title;
 let diffRequest = 0, refreshRequest = 0;
 let diffLayout = "unified", currentPatch = "";
 
@@ -89,6 +90,7 @@ function controls() {
   $("chat-send").disabled = !chat.available || chat.sending || !$("chat-input").value.trim();
   $("chat-new").disabled = !chat.available || chat.sending;
   $("chat-input").disabled = !chat.available;
+  $("chat-mode").disabled = !chat.available || chat.modeBusy;
 }
 
 function rowButton(name, title, className, onclick) {
@@ -372,8 +374,75 @@ function clock(seconds) {
   return new Date(seconds * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
 }
 
+const decisionWords = {yes:"Approved", no:"Denied", always:"Always allowed", batch:"Approved with the rest of the batch"};
+const answerLabels = {yes:"Approve", always:"Always allow", batch:"Approve the rest", no:"Deny"};
+const callMarks = {pending:"·", running:"…"};
+
+// Unified diffs get coloured lines; other previews (new file content, push targets) are shown as they are.
+function previewBlock(text) {
+  const pre = node("pre", "approval-preview");
+  const diff = /^(--- |@@ )/m.test(text);
+  for (const line of text.split("\n")) {
+    const kind = !diff ? "" : line.startsWith("@@") ? "hunk" : /^(\+\+\+|---) /.test(line) ? "meta"
+      : line[0] === "+" ? "add" : line[0] === "-" ? "del" : "";
+    pre.append(node("span", kind, line || " "));
+  }
+  return pre;
+}
+
+function approvalEntry(e) {
+  const waiting = e.state === "waiting";
+  const wrap = node("div", "msg approval" + (waiting ? " waiting" : "") + (e.high_danger ? " danger" : ""));
+  const body = node("div", "msg-body");
+  const head = node("div", "approval-head");
+  const risk = e.risk || "";
+  head.append(icon("shield"), node("strong", "", waiting ? "Run " + e.tool + "?" : e.tool), node("span", "risk " + risk, risk.toUpperCase()));
+  if (e.total > 1) head.append(node("span", "approval-count", "Call " + e.index + " of " + e.total));
+  body.append(head);
+  if (e.reasons?.length) {
+    const list = node("ul", "approval-reasons");
+    for (const reason of e.reasons) list.append(node("li", "", reason));
+    body.append(list);
+  }
+  const args = node("pre", "approval-args", e.args);
+  if (waiting) {
+    // The diff or the command is what needs reviewing, so it is open; the raw arguments are one click away.
+    if (e.preview) {
+      body.append(previewBlock(e.preview));
+      const more = node("details", "approval-details");
+      more.append(node("summary", "", "Arguments"), args);
+      body.append(more);
+    } else body.append(args);
+    const actions = node("div", "approval-actions");
+    if (!e.web) actions.append(node("span", "approval-hint", "Answer in the terminal."));
+    else {
+      if (e.high_danger) actions.append(node("span", "approval-hint", "High-risk call: approve it in the terminal, or deny it here."));
+      for (const option of ["yes", "always", "batch", "no"]) {
+        if (!e.options.includes(option)) continue;
+        const button = node("button", option === "yes" ? "primary" : option === "no" ? "deny" : "", answerLabels[option]);
+        if (option === "always") button.title = "Run " + e.tool + " without asking for the rest of this session";
+        if (option === "batch") button.title = "Approve this call and the rest of this batch, except high-risk calls";
+        button.onclick = () => answerApproval(e.id, option, actions);
+        actions.append(button);
+      }
+    }
+    body.append(actions);
+  } else {
+    const more = node("details", "approval-details");
+    more.append(node("summary", "", "Details"));
+    if (e.preview) more.append(previewBlock(e.preview));
+    more.append(args);
+    body.append(more);
+  }
+  const answer = waiting ? (e.web ? "Waiting for your answer here or in the terminal" : "Waiting for your answer in the terminal")
+    : (decisionWords[e.state] || e.state) + (e.by === "web" ? " in the web UI" : " in the terminal");
+  wrap.append(body, node("div", "msg-meta", clock(e.time) + " · " + answer));
+  return wrap;
+}
+
 function chatEntry(e) {
   const meta = [clock(e.time)];
+  if (e.role === "approval") return approvalEntry(e);
   if (e.role === "notice" || (e.role === "user" && e.new_chat && !e.text)) {
     const text = e.role === "notice" ? e.text : "Started a new relay chat. " + (userStates[e.state] || "");
     return node("div", "msg notice", text);
@@ -391,7 +460,7 @@ function chatEntry(e) {
       const status = call.status || "running";
       const item = node("li");
       item.title = call.tool + " " + call.args;
-      item.append(node("span", "tool-status " + status, status === "running" ? "…" : status.toUpperCase()),
+      item.append(node("span", "tool-status " + status, callMarks[status] || status.toUpperCase()),
                   node("strong", "", call.tool), node("span", "args", call.args));
       if (call.ms !== undefined) item.append(node("span", "tool-time", call.ms + " ms"));
       list.append(item);
@@ -421,7 +490,7 @@ function chatPlaceholder() {
       node("p", "", "Run web-ai-cli, for example with --gemini or --chat-url, then press W in the terminal to open this page with chat."));
   } else {
     box.append(icon("chat"), node("strong", "", "Ask the assistant for something"),
-      node("p", "", "Messages go to your relay chat like the T command. Tool calls still need approval in the terminal."));
+      node("p", "", "Messages go to your relay chat like the T command. Tool calls that need approval appear here, and you can answer them here or in the terminal."));
   }
   return box;
 }
@@ -451,10 +520,54 @@ function renderChat(changed = []) {
   $("chat-delivery").hidden = !chat.available || !status.label;
   const last = Math.max(0, ...chat.entries.keys());
   if (state.view === "chat" && !document.hidden) chat.seen = Math.max(chat.seen, last);
-  const unread = [...chat.entries.values()].filter(e => e.id > chat.seen && e.role === "assistant").length;
-  $("chat-unread").textContent = String(unread);
-  $("chat-unread").hidden = !unread;
+  const all = [...chat.entries.values()];
+  const unread = all.filter(e => e.id > chat.seen && e.role === "assistant").length;
+  chat.waiting = all.filter(e => e.role === "approval" && e.state === "waiting").length;
+  const badge = $("chat-unread");
+  badge.textContent = chat.waiting ? "!" : String(unread);
+  badge.title = chat.waiting ? "A tool call is waiting for your approval" : unread + (unread === 1 ? " new reply" : " new replies");
+  badge.classList.toggle("attention", chat.waiting > 0);
+  badge.hidden = !chat.waiting && !unread;
+  document.title = (chat.waiting ? "Approval needed · " : "") + pageTitle;
+  renderMode(status);
   controls();
+}
+
+function renderMode(status) {
+  const pick = $("chat-mode-pick"), select = $("chat-mode"), modes = status.modes || [];
+  if (modes.length && select.options.length !== modes.length) {
+    select.replaceChildren(...modes.map(([value, label, note]) => {
+      const option = node("option", "", label);
+      option.value = value; option.title = note;
+      return option;
+    }));
+  }
+  if (status.mode && !chat.modeBusy) select.value = status.mode;
+  const current = modes.find(m => m[0] === select.value);
+  pick.title = current ? "Approval mode: " + current[2] : "Approval mode";
+  pick.classList.toggle("auto", select.value === "auto");
+  pick.hidden = !chat.available || !status.mode;
+}
+
+async function answerApproval(id, decision, actions) {
+  const buttons = actions.querySelectorAll("button");
+  for (const button of buttons) button.disabled = true;
+  notice();
+  try {
+    await post("/api/chat/approval", {id, decision});
+    setTimeout(pollChat, 250);  // the relay picks the answer up within a moment
+  } catch (e) {
+    notice(e.message, true);
+    for (const button of buttons) button.disabled = false;
+    await pollChat();
+  }
+}
+
+async function setMode() {
+  chat.modeBusy = true; controls(); notice();
+  try { await post("/api/chat/mode", {mode:$("chat-mode").value}); }
+  catch (e) { notice(e.message, true); }
+  finally { chat.modeBusy = false; await pollChat(); }
 }
 
 async function pollChat() {
@@ -485,7 +598,8 @@ async function pollChat() {
     renderChat();
   } finally {
     chat.polling = false;
-    if (again) chat.timer = setTimeout(pollChat, state.view === "chat" && !document.hidden ? 1200 : 5000);
+    const watching = (state.view === "chat" && !document.hidden) || chat.waiting;
+    if (again) chat.timer = setTimeout(pollChat, watching ? 1200 : 5000);
   }
 }
 
@@ -541,6 +655,7 @@ $("chat-input").onkeydown = e => {
 };
 $("chat-form").onsubmit = e => { e.preventDefault(); sendChat(); };
 $("chat-new").onclick = () => sendChat(true);
+$("chat-mode").onchange = setMode;
 $("upload-open").onclick = () => openUpload();
 $("picker").onchange = e => setUploads(e.target.files);
 $("upload-submit").onclick = () => mutate(async () => {

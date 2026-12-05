@@ -25,7 +25,7 @@ Connects your Chrome to the local `gemini-cli` relay over a localhost WebSocket:
 1. Make sure Chrome is signed in to Gemini and the mode picker shows the model you want (for example Neon).
 2. Start `web-ai-cli --gemini` in a terminal and type your first task. If the extension is still connecting, switch to your Gemini tab or click the extension icon. Press any key to use the clipboard instead.
 3. `gemini-cli` opens a new Gemini chat (it reuses a blank one if one is open) and sends the bootstrap prompt with your task.
-4. From then on it runs by itself. Neon's tool calls run in the terminal; `[write]`, `[exec]` and `[desktop]` calls still wait for your approval there, as before. The results are typed back into the same chat. When Neon answers without a tool call, the terminal shows the answer.
+4. From then on it runs by itself. Neon's tool calls run in the terminal; `[write]`, `[exec]` and `[desktop]` calls still wait for your approval, in the terminal or in the web UI's chat (`--mode auto` asks only for calls with a safety warning). The results are typed back into the same chat. When Neon answers without a tool call, the terminal shows the answer.
 5. Press **[t]** in the terminal for a follow-up task, or just type in the Gemini chat yourself: when Neon answers with a tool call, it's picked up either way.
 
 | Key | What it does |

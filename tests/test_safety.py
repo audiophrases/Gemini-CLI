@@ -15,6 +15,20 @@ def _ctx(tmp_path: Path) -> ExecutionContext:
     )
 
 
+def test_auto_mode_asks_only_for_calls_with_a_warning(tmp_path: Path):
+    ctx = _ctx(tmp_path)
+    tools = get_tool_map()
+
+    def asks(tool: str, **args) -> bool:
+        return assess_tool_call(ToolCall(id="1", tool=tool, args=args), tools[tool], ApprovalMode.AUTO, set(), ctx).requires_prompt
+
+    assert not asks("fs_write", path="notes.txt", content="x")
+    assert not asks("win_powershell", command="Get-ChildItem")
+    assert asks("win_powershell", command="Remove-Item build -Recurse")
+    assert asks("fs_manage", action="delete", source="notes.txt", permanent=True)
+    assert asks("win_kill_process", pid=1234, force=True)
+
+
 def test_tiered_auto_approves_read_and_prompts_write(tmp_path: Path):
     tools = get_tool_map()
     ctx = _ctx(tmp_path)

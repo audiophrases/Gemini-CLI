@@ -33,7 +33,7 @@ from .bridge import (
     extension_origin,
 )
 from .chat_log import ChatLog
-from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolSpec
+from .models import ApprovalMode, ExecutionContext, RiskLevel, ToolCall, ToolCallOutcome, ToolSpec
 from .protocol import (
     PROTOCOL_VERSION,
     USER_TASK_HEADER,
@@ -64,6 +64,18 @@ _RISK_STYLES = {
     RiskLevel.DESKTOP: "bold cyan",
     RiskLevel.EXEC: "bold red",
 }
+
+# Each approval mode's name in the web UI and what it does, in the order [a] cycles through them.
+_MODES = {
+    ApprovalMode.TIERED: ("Ask for changes", "Read-only tools run without asking. Other calls wait for your approval."),
+    ApprovalMode.ASK_ALL: ("Ask every time", "Every tool call waits for your approval."),
+    ApprovalMode.AUTO_SAFE: ("Ask for changes, allow screenshots",
+                             "Read-only tools and screenshots run without asking. Other calls wait for your approval."),
+    ApprovalMode.AUTO: ("Auto", "Tool calls run without asking, except calls with a safety warning."),
+}
+_DECISIONS = {"yes": "approved", "no": "denied", "always": "always allow this tool", "batch": "approve the rest of the batch"}
+# Arguments shown on a web UI approval card; the terminal shows them in full.
+MAX_APPROVAL_ARGS = 4000
 
 
 def _configure_stdio_utf8() -> None:
@@ -101,6 +113,8 @@ def _print_banner(
     body.append(f"{ctx.cwd.as_posix()}\n", style="bright_white")
     body.append("Approval mode: ", style="bold")
     body.append(f"{mode.value}", style="yellow")
+    if mode is ApprovalMode.AUTO:
+        body.append(" (asks only for calls with a safety warning)", style="dim")
     body.append("  |  Tools loaded: ", style="bold")
     body.append(f"{tool_count}", style="green")
     body.append("  |  Watch: ", style="bold")
@@ -224,14 +238,55 @@ def _process_bridge_events(
             )
 
 
+def _can_poll_keyboard() -> bool:
+    """Whether the terminal can be read without blocking, so an approval can also be answered in the web UI."""
+    return msvcrt is not None and sys.stdin.isatty()
+
+
+def _read_answer(prompt: str, web_answer: Callable[[], str | None]) -> tuple[str, bool]:
+    """Read a line typed in the terminal, or stop at the web UI's answer. Returns (answer, came from the web UI)."""
+    assert msvcrt is not None
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    typed: list[str] = []
+    while True:
+        answer = web_answer()
+        if answer is not None:
+            sys.stdout.write("\n")
+            return answer, True
+        while msvcrt.kbhit():
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                return "".join(typed), False
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in ("\x00", "\xe0"):  # arrow and function keys arrive as two characters
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+            elif ch == "\x08":
+                if typed:
+                    typed.pop()
+                    sys.stdout.write("\b \b")
+            elif ch.isprintable():
+                typed.append(ch)
+                sys.stdout.write(ch)
+            sys.stdout.flush()
+        time.sleep(0.05)
+
+
 def _prompt_confirmation(
     call: ToolCall,
     spec: ToolSpec,
     assessment: SafetyAssessment,
     index: int,
     total: int,
+    web_answer: Callable[[], str | None] | None = None,
 ) -> str:
-    """Display tool risk card and ask the user whether to approve execution."""
+    """Display tool risk card and ask the user whether to approve execution.
+
+    With ``web_answer``, the web UI's chat can answer too: whichever answer arrives first counts.
+    """
     _flush_keyboard_buffer()
     style = _RISK_STYLES[spec.risk]
     args_str = json.dumps(call.args, indent=2, ensure_ascii=False)
@@ -264,7 +319,14 @@ def _prompt_confirmation(
     prompt_str = f"Approve? ({', '.join(options)}) [y/N]: "
 
     try:
-        raw = input(prompt_str).strip().lower()
+        if web_answer is None:
+            raw = input(prompt_str).strip().lower()
+        else:
+            console.print("[dim]You can also answer in the web UI's chat.[/dim]")
+            raw, from_web = _read_answer(prompt_str, web_answer)
+            raw = raw.strip().lower()
+            if from_web:
+                console.print(f"[cyan]Answered in the web UI: {_DECISIONS.get(raw, raw)}.[/cyan]")
     except (EOFError, KeyboardInterrupt):
         return "no"
 
@@ -293,9 +355,13 @@ class RelaySession:
     ui_port: int = 0
     # The conversation as the web UI's chat view shows it, and the messages typed there.
     chat_log: ChatLog = field(default_factory=ChatLog)
+    # The approval mode the terminal last reported. The web UI can change the mode at any time.
+    mode_shown: ApprovalMode | None = None
 
     def __post_init__(self) -> None:
         self.chat_log.describe = lambda: _chat_status(self)
+        self.chat_log.set_mode = lambda value: _set_mode(self, value)
+        self.mode_shown = self.runner.mode
 
     def close_workspace(self) -> None:
         if self.workspace_ui is not None:
@@ -470,24 +536,28 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
     for warn in parsed.warnings:
         console.print(f"[yellow]Parser note:[/yellow] {escape(warn)}")
 
-    # Log auto-approved calls cleanly
-    for c in parsed.tool_calls:
-        spec = runner.tool_map.get(c.tool)
-        if spec and spec.risk == RiskLevel.READ and runner.mode != ApprovalMode.ASK_ALL:
-            console.print(f"  [green]▶ auto-run[/green] [bold]{c.tool}[/bold] {json.dumps(c.args, ensure_ascii=False)}")
-            if c.tool == "browser_pick":
-                console.print("    [cyan]Waiting for you to click an element in Chrome (Esc in the page cancels)…[/cyan]")
-
-    tool_entry = chat_log.add("tool", parsed.thought or "", state="running",
-                              calls=[_chat_call(c) for c in parsed.tool_calls])
+    # The chat view follows the batch call by call.
+    calls_view = [_chat_call(c, status="pending") for c in parsed.tool_calls]
+    tool_entry = chat_log.add("tool", parsed.thought or "", state="running", calls=list(calls_view))
 
     def confirm(call: ToolCall, spec: ToolSpec, assessment: SafetyAssessment, index: int, total: int) -> str:
-        chat_log.add("notice", f"Approve or deny {call.tool} in the terminal to continue.")
-        return _prompt_confirmation(call, spec, assessment, index, total)
+        return _ask_approval(session, call, spec, assessment, index, total)
 
-    outcomes = runner.execute_batch(parsed.tool_calls, confirm_fn=confirm, thought=parsed.thought)
-    chat_log.update(tool_entry, state="done",
-                    calls=[_chat_call(o.call, status=o.status, ms=o.duration_ms) for o in outcomes])
+    def on_start(index: int, call: ToolCall, asked: bool) -> None:
+        if not asked:
+            console.print(Text.assemble("  ", ("▶ auto-run ", "green"), (call.tool, "bold"), " ", _chat_call(call)["args"]))
+        if call.tool == "browser_pick":
+            console.print("    [cyan]Waiting for you to click an element in Chrome (Esc in the page cancels)…[/cyan]")
+        calls_view[index - 1] = _chat_call(call, status="running")
+        chat_log.update(tool_entry, calls=list(calls_view))
+
+    def on_finish(index: int, outcome: ToolCallOutcome) -> None:
+        calls_view[index - 1] = _chat_call(outcome.call, status=outcome.status, ms=outcome.duration_ms)
+        chat_log.update(tool_entry, calls=list(calls_view))
+
+    outcomes = runner.execute_batch(parsed.tool_calls, confirm_fn=confirm, thought=parsed.thought,
+                                    on_start=on_start, on_finish=on_finish)
+    chat_log.update(tool_entry, state="done")
 
     summary_table = Table(box=box.SIMPLE, show_header=True)
     summary_table.add_column("ID", style="dim")
@@ -527,6 +597,66 @@ def _chat_call(call: ToolCall, **result: Any) -> dict[str, Any]:
     return {"tool": call.tool, "args": args if len(args) <= 240 else args[:239] + "…", **result}
 
 
+def _web_approvals(session: RelaySession) -> bool:
+    """Whether the web UI is running and the terminal can wait for its answer and for keys at the same time."""
+    return session.workspace_ui is not None and _can_poll_keyboard()
+
+
+def _ask_approval(
+    session: RelaySession, call: ToolCall, spec: ToolSpec, assessment: SafetyAssessment, index: int, total: int
+) -> str:
+    """Ask for approval in the terminal and on a card in the web UI's chat. The first answer counts.
+
+    The web UI can answer only while it runs and the terminal can be polled without blocking, and it can
+    only deny a high-risk call: approving one still takes the terminal.
+    """
+    chat_log = session.chat_log
+    options = ["yes", "no"]
+    if assessment.allow_session_trust:
+        options.append("always")
+    if total > 1 and index < total and not assessment.high_danger:
+        options.append("batch")
+    web = _web_approvals(session)
+    args = json.dumps(call.args, indent=2, ensure_ascii=False)
+    entry = chat_log.ask(
+        options=["no"] if assessment.high_danger else options, web=web,
+        tool=call.tool, risk=spec.risk.value, index=index, total=total,
+        args=args if len(args) <= MAX_APPROVAL_ARGS else args[:MAX_APPROVAL_ARGS - 1] + "…",
+        reasons=assessment.reasons, preview=assessment.preview or "", high_danger=assessment.high_danger,
+    )
+    answered_on_web = False
+
+    def web_answer() -> str | None:
+        nonlocal answered_on_web
+        decision = chat_log.answer_for(entry)
+        answered_on_web = decision is not None
+        return decision
+
+    decision = _prompt_confirmation(call, spec, assessment, index, total, web_answer if web else None)
+    chat_log.resolve(entry, decision, by="web" if answered_on_web else "terminal")
+    return decision
+
+
+def _set_mode(session: RelaySession, value: str) -> None:
+    """Switch the approval mode, from [a] in the terminal or from the web UI, and note it in the chat."""
+    try:
+        mode = ApprovalMode(value)
+    except ValueError:
+        raise ValueError("Choose one of the listed approval modes.") from None
+    if session.runner.mode is not mode:
+        session.runner.mode = mode
+        name, note = _MODES[mode]
+        session.chat_log.add("notice", f"Approval mode: {name}. {note}")
+
+
+def _announce_mode(session: RelaySession) -> None:
+    """Report a mode change in the terminal, including one made in the web UI."""
+    mode = session.runner.mode
+    if mode is not session.mode_shown:
+        session.mode_shown = mode
+        console.print(f"[yellow]Approval mode: {mode.value}[/yellow] [dim]({_MODES[mode][1]})[/dim]")
+
+
 def _chat_status(session: RelaySession) -> dict[str, Any]:
     """How a message typed in the web UI reaches the chat, for the chat view's header."""
     ap = session.autopilot
@@ -539,11 +669,13 @@ def _chat_status(session: RelaySession) -> dict[str, Any]:
         via, label = "clipboard", "Messages are copied to the clipboard. Paste each one into your chat."
     if not session.auto_watch:
         label += " They are sent after your next terminal command."
-    return {"delivery": via, "label": label}
+    return {"delivery": via, "label": label, "mode": session.runner.mode.value,
+            "modes": [[mode.value, name, note] for mode, (name, note) in _MODES.items()]}
 
 
 def _deliver_web_messages(session: RelaySession) -> None:
     """Send the messages typed in the web UI's chat, in order, as [t] and [b] would."""
+    _announce_mode(session)
     ctx = session.runner.ctx
     for entry_id, text, new_chat in session.chat_log.take():
         console.print(Text.assemble(("Web UI: ", "bold cyan"), text or "start a new chat"))
@@ -570,9 +702,8 @@ def _read_multiline_from_stdin() -> str:
 
 
 def _cycle_mode(current: ApprovalMode) -> ApprovalMode:
-    order = [ApprovalMode.TIERED, ApprovalMode.ASK_ALL, ApprovalMode.AUTO_SAFE]
-    idx = (order.index(current) + 1) % len(order)
-    return order[idx]
+    order = list(_MODES)
+    return order[(order.index(current) + 1) % len(order)]
 
 
 def _print_autopilot_status(session: RelaySession) -> None:
@@ -761,8 +892,8 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         return True
 
     if key == "a":
-        runner.mode = _cycle_mode(runner.mode)
-        console.print(f"[yellow]Approval mode changed to: {runner.mode.value}[/yellow]")
+        _set_mode(session, _cycle_mode(runner.mode))
+        _announce_mode(session)
         return True
 
     if key == "c":
@@ -1070,7 +1201,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=[m.value for m in ApprovalMode],
         default=ApprovalMode.TIERED.value,
-        help="Tool approval policy: tiered (default), ask-all, or auto-safe.",
+        help="Tool approval policy: tiered (default), ask-all, auto-safe, or auto "
+             "(run every call without asking, except calls with a safety warning).",
     )
     parser.add_argument("--manual", action="store_true", help="Disable clipboard auto-watch and prompt manually.")
     parser.add_argument(

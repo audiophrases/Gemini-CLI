@@ -40,6 +40,21 @@ Drop files onto the workspace or use **Upload files** to add them to the reposit
 
 ### Chat
 
-**Chat** shows the relay conversation: your tasks, the assistant's replies, and each batch of tool calls with its result. A message sent there goes to the chat the same way as **T** in the terminal: typed in by the browser adapter, or copied to the clipboard for you to paste. **New chat** starts a fresh relay chat, like **B**, and uses any text in the box as its first task. Tool approvals still happen in the terminal, and the chat view tells you when one is waiting. `web-ai-cli --ui` has no relay session, so its chat view only explains how to start one.
+**Chat** shows the relay conversation: your tasks, the assistant's replies, and each batch of tool calls as it runs. A message sent there goes to the chat the same way as **T** in the terminal: typed in by the browser adapter, or copied to the clipboard for you to paste. **New chat** starts a fresh relay chat, like **B**, and uses any text in the box as its first task. `web-ai-cli --ui` has no relay session, so its chat view only explains how to start one.
+
+### Approvals
+
+A tool call that needs approval appears in the chat as a card with its diff or command, and in the terminal as before. Answer in either place; the first answer counts. While a call is waiting, **Chat** in the sidebar shows **!** and the tab title starts with "Approval needed". **Always allow** stops asking about that tool for the rest of the session, except for commands. **Approve the rest** covers the remaining calls in the batch. High-risk calls, such as a recursive delete, can be denied on the page but only approved in the terminal.
+
+The menu in the chat header sets the approval mode, as **A** does in the terminal. `--mode` sets it at startup, for example `web-ai-cli --gemini --mode auto`.
+
+| Mode | Runs without asking |
+| --- | --- |
+| Ask for changes (`tiered`, the default) | Read-only tools |
+| Ask every time (`ask-all`) | Nothing |
+| Ask for changes, allow screenshots (`auto-safe`) | Read-only tools and screenshots |
+| Auto (`auto`) | Every call without a safety warning |
+
+Calls with a safety warning ask in every mode. Warnings cover recursive or forced deletes, registry, permission and account changes, Windows system folders, permanent deletes, forced process kills, and pushes to `main` or `master`. Auto mode runs every other command and file change as soon as the chat sends it. Use it with a chat you trust, in work you can restore, such as a Git checkout with everything committed. The browser autopilot still pauses after `--max-auto-turns` automatic turns in a row.
 
 The existing `gemini-cli` and `win-gemini` commands accept the same options. For browser-assisted chat relay setup, see the [Chrome extension guide](chrome-extension/README.md).

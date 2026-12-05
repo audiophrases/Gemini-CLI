@@ -175,6 +175,50 @@ def test_chat_endpoints(repo: Path):
             thread.join()
 
 
+def test_chat_approval_and_mode_endpoints(repo: Path):
+    with WorkspaceServer(repo) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with httpx.Client(base_url=server.url, trust_env=False) as client:
+                headers = {"Origin": server.url, "X-Workspace-Request": "1"}
+
+                def answer(entry_id, decision, **extra):
+                    return client.post("/api/chat/approval", json={"id": entry_id, "decision": decision},
+                                       headers={**headers, **extra})
+
+                assert answer(1, "yes").status_code == 409  # no relay session
+                server.chat = log = ChatLog()
+                assert client.post("/api/chat/mode", json={"mode": "auto"}, headers=headers).status_code == 400
+                modes = []
+                log.set_mode = modes.append
+                assert client.post("/api/chat/mode", json={"mode": "auto"}, headers=headers).json() == {"ok": True}
+                assert client.post("/api/chat/mode", json={"mode": 3}, headers=headers).status_code == 400
+                assert modes == ["auto"]
+                assert client.get("/api/chat/mode").status_code == 404
+
+                card = log.ask(options=["yes", "no", "always"], web=True, tool="fs_write")
+                terminal_only = log.ask(options=["yes", "no"], web=False, tool="fs_write")
+                danger = log.ask(options=["no"], web=True, tool="win_powershell", high_danger=True)
+                assert answer(card, "yes", Origin="https://other.test").status_code == 403
+                assert answer(card, "batch").json()["error"] == "That answer is not available for this tool call."
+                assert answer(terminal_only, "yes").json()["error"] == "Answer this tool call in the terminal."
+                assert "only be approved in the terminal" in answer(danger, "yes").json()["error"]
+                assert answer(True, "yes").status_code == 400 and answer(999, "yes").status_code == 400
+                assert answer(danger, "no").status_code == 200
+                assert answer(card, "always").json() == {"ok": True}
+                assert "already been answered" in answer(card, "no").json()["error"]
+                assert log.answer_for(card) == "always" and log.answer_for(card) is None
+                log.resolve(card, "always", by="web")
+                log.resolve(danger, "yes", by="terminal")  # the terminal answered first: the web answer is dropped
+                assert log.answer_for(danger) is None
+                states = {e["id"]: (e["state"], e.get("by")) for e in client.get("/api/chat").json()["entries"]}
+                assert states == {card: ("always", "web"), terminal_only: ("waiting", None), danger: ("yes", "terminal")}
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_chat_log_limits():
     log = ChatLog()
     for n in range(10):
