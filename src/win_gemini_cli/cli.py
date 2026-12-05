@@ -7,7 +7,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +44,8 @@ from .runner import RelayRunner
 from .safety import SafetyAssessment
 from .tools import get_all_tools
 from .tools.browser import format_picked_element_message
+from .web_ui import WorkspaceServer, run_workspace
+from .workspace import Workspace
 
 if sys.platform == "win32":
     import msvcrt
@@ -141,6 +145,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             r"[bold]\[a][/bold] approval mode  "
             r"[bold]\[c][/bold] change cwd  "
             r"[bold]\[s][/bold] tools/stats  "
+            r"[bold]\[w][/bold] source control  "
             r"[bold]\[h][/bold] help  "
             r"[bold]\[q][/bold] quit"
         )
@@ -158,6 +163,7 @@ def _print_shortcuts(auto_watch: bool) -> None:
             "[bold]a[/bold] mode, "
             "[bold]c[/bold] cwd, "
             "[bold]s[/bold] stats, "
+            "[bold]w[/bold] source control, "
             "[bold]q[/bold] quit"
         )
 
@@ -287,6 +293,13 @@ class RelaySession:
     # A message left on the clipboard when the autopilot paused itself; [g] sends it once resumed.
     held_outbound: tuple[str, str, tuple[Path, ...]] | None = None
     told_autopilot_off: bool = False
+    workspace_ui: WorkspaceServer | None = None
+
+    def close_workspace(self) -> None:
+        if self.workspace_ui is not None:
+            self.workspace_ui.shutdown()
+            self.workspace_ui.server_close()
+            self.workspace_ui = None
 
 
 def _deliver(
@@ -528,6 +541,19 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
     if key == "q":
         return False
 
+    if key == "w":
+        try:
+            root = Workspace(runner.ctx.cwd).root
+            if session.workspace_ui is None or session.workspace_ui.workspace.root != root:
+                session.close_workspace()
+                session.workspace_ui = WorkspaceServer(root)
+                threading.Thread(target=session.workspace_ui.serve_forever, daemon=True).start()
+            console.print(f"Source control: {session.workspace_ui.url}")
+            webbrowser.open(session.workspace_ui.url)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+        return True
+
     if key in {"h", "?"}:
         _print_shortcuts(session.auto_watch)
         console.print(f"[dim]Audit log: {runner.log_path.as_posix()}[/dim]")
@@ -748,6 +774,8 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
     if not start_cwd.is_dir():
         console.print(f"[red]Invalid --cwd directory: {start_cwd}[/red]")
         return 2
+    if args.ui:
+        return run_workspace(start_cwd, args.ui_port, open_browser=not args.no_open)
 
     data_dir = get_app_data_dir()
     ctx = ExecutionContext(
@@ -841,9 +869,6 @@ def _run_relay_session(
         auto_watch=auto_watch,
     )
 
-    def on_neon_reply(data: dict[str, Any]) -> None:
-        _handle_neon_reply(session, data)
-
     initial_task = args.task
     if initial_task is None and not args.no_clipboard_init and sys.stdin.isatty():
         console.print("Enter your first task, or press [bold]Enter[/bold] to add one later.")
@@ -867,6 +892,19 @@ def _run_relay_session(
                     "[dim]Once the Chrome extension connects, Neon's replies are picked up from the Gemini tab "
                     "and the results typed back in, without copying.[/dim]"
                 )
+
+    try:
+        return _relay_commands(session)
+    finally:
+        session.close_workspace()
+
+
+def _relay_commands(session: RelaySession) -> int:
+    auto_watch = session.auto_watch
+    ctx = session.runner.ctx
+
+    def on_neon_reply(data: dict[str, Any]) -> None:
+        _handle_neon_reply(session, data)
 
     _print_shortcuts(auto_watch)
     if auto_watch:
@@ -892,7 +930,7 @@ def _run_relay_session(
         try:
             while True:
                 _process_bridge_events(ctx.bridge, on_neon_reply)
-                cmd = input("relay [p/m/t/b/r/i/e/g/a/c/s/h/q]> ").strip().lower()
+                cmd = input("relay [p/m/t/b/r/i/e/g/a/c/s/w/h/q]> ").strip().lower()
                 if not cmd:
                     continue
                 if not _handle_command_action(cmd[0], session):
@@ -906,11 +944,14 @@ def _run_relay_session(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="gemini-cli",
+        prog="web-ai-cli" if Path(sys.argv[0]).stem == "web-ai-cli" else "gemini-cli",
         description="Zero-API-Key Windows OS agentic clipboard relay CLI for Gemini Neon (gemini.google.com).",
     )
     parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the Neon bootstrap prompt.")
     parser.add_argument("--cwd", default=str(Path.cwd()), help="Initial working directory for Windows tools.")
+    parser.add_argument("--ui", action="store_true", help="Open the repository's local source-control web UI.")
+    parser.add_argument("--ui-port", type=int, default=0, help="Local web UI port (default: an available port).")
+    parser.add_argument("--no-open", action="store_true", help="Print the web UI URL without opening a browser.")
     parser.add_argument(
         "--mode",
         choices=[m.value for m in ApprovalMode],

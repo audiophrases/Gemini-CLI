@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
+web-ai-cli = "win_gemini_cli.cli:main"
 gemini-cli = "win_gemini_cli.cli:main"
 win-gemini = "win_gemini_cli.cli:main"
 

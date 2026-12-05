@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Source control · Web AI CLI</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><span class="brand-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#terminal"></use></svg></span>Web AI CLI</div>
+    <div class="nav-group">
+      <div class="rail-label">Workspace</div>
+      <nav aria-label="Workspace">
+        <button id="nav-tree" class="nav-item active"><svg class="icon" aria-hidden="true"><use href="/icons.svg#tree"></use></svg> Working tree <span id="nav-count" class="nav-count">0</span></button>
+        <button id="nav-history" class="nav-item"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"></use></svg> Commit history</button>
+      </nav>
+    </div>
+    <div class="rail-bottom"><button id="shortcuts"><svg class="icon" aria-hidden="true"><use href="/icons.svg#keyboard"></use></svg> Shortcuts</button><div class="session"><span class="lamp"></span> Local workspace</div></div>
+  </aside>
+  <main>
+    <header class="topbar"><div class="crumb"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder"></use></svg> <span>Workspace</span> <svg class="icon" aria-hidden="true"><use href="/icons.svg#chevron"></use></svg> <strong id="repo-name">Repository</strong></div><button id="refresh" class="ghost" title="Refresh workspace (R)"><svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh"></use></svg> <span>Refresh</span></button></header>
+    <div class="page">
+      <div class="page-heading">
+        <div><h1 id="page-title">Source control</h1><div class="branch-info"><span class="branch-pill"><svg class="icon" aria-hidden="true"><use href="/icons.svg#branch"></use></svg> <span id="branch">…</span></span><span id="tracking"></span></div></div>
+        <div class="actions"><button id="upload-open"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg> Upload files</button><button id="push-open" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg> Push</button></div>
+      </div>
+      <div id="notice" role="status" hidden></div>
+      <section id="metrics" aria-label="Repository summary">
+        <div class="metric"><span class="metric-icon blue"><svg class="icon" aria-hidden="true"><use href="/icons.svg#changed"></use></svg></span><div><span class="metric-label">Working changes</span><strong id="working-count">—</strong></div></div>
+        <div class="metric"><span class="metric-icon green"><svg class="icon" aria-hidden="true"><use href="/icons.svg#layers"></use></svg></span><div><span class="metric-label">Staged files</span><strong id="staged-count">—</strong></div></div>
+        <div class="metric"><span class="metric-icon purple"><svg class="icon" aria-hidden="true"><use href="/icons.svg#commit"></use></svg></span><div><span id="ahead-label" class="metric-label">Commits ahead</span><strong id="ahead-count">—</strong></div></div>
+      </section>
+      <div class="panes">
+        <section class="panel side-panel" aria-label="Repository changes">
+          <div class="panel-title"><span id="list-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#layers"></use></svg></span><h2 id="list-title">Changes</h2></div>
+          <div class="filter"><label><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"></use></svg><input id="filter" type="search" placeholder="Filter files…" aria-label="Filter files or commits"></label></div>
+          <div id="list" aria-live="polite"></div>
+          <form id="commit-form">
+            <label for="message"><span><svg class="icon" aria-hidden="true"><use href="/icons.svg#commit"></use></svg></span> Commit message</label>
+            <textarea id="message" rows="3" placeholder="Describe this change…" maxlength="12000"></textarea>
+            <button type="submit" class="primary" id="commit" disabled><svg class="icon" aria-hidden="true"><use href="/icons.svg#check"></use></svg> Commit staged changes</button>
+          </form>
+        </section>
+        <section class="panel diff-panel" aria-label="Diff viewer">
+          <div class="panel-title"><span><svg class="icon" aria-hidden="true"><use href="/icons.svg#diff"></use></svg></span><h2>Diff viewer</h2>
+            <div class="view-mode" role="group" aria-label="Diff layout"><button id="unified" aria-pressed="true">Unified</button><button id="split" aria-pressed="false">Split</button></div>
+            <button class="small-tool" id="wrap" aria-pressed="false" title="Wrap long lines"><svg class="icon" aria-hidden="true"><use href="/icons.svg#wrap"></use></svg> <span>Wrap</span></button></div>
+          <div class="diff-meta"><div class="file-title"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file"></use></svg> <strong id="diff-title">Select a change</strong></div><div class="line-count" id="line-count"></div></div>
+          <div id="diff" tabindex="0" aria-label="Diff content"></div>
+          <div class="diff-foot"><span id="scope-label">Unified diff</span><span id="preview-limit"></span></div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <dialog id="dialog"><form method="dialog" class="dialog-close"><button class="icon-only" aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="/icons.svg#x"></use></svg></button></form>
+    <section id="upload-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg></span><h2>Upload files</h2><p>Files are added to the repository root as working changes. Existing files are kept.</p>
+      <label id="dropzone" class="dropzone" for="picker"><svg class="icon" aria-hidden="true"><use href="/icons.svg#upload"></use></svg> <strong>Choose files or drop them here</strong><span>Up to 16 MiB per file</span></label>
+      <input id="picker" type="file" multiple><ul id="upload-list"></ul><button id="upload-submit" class="primary" disabled>Upload files</button></section>
+    <section id="push-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg></span><h2>Push commits</h2><p id="push-detail"></p><button id="push-submit" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud"></use></svg> Push commits</button></section>
+    <section id="help-panel" hidden><span class="dialog-icon"><svg class="icon" aria-hidden="true"><use href="/icons.svg#keyboard"></use></svg></span><h2>Keyboard shortcuts</h2>
+      <dl><dt>Refresh workspace</dt><dd><kbd>R</kbd></dd><dt>Filter files or history</dt><dd><kbd>/</kbd></dd><dt>Commit staged changes</dt><dd><kbd>Ctrl / ⌘</kbd> + <kbd>Enter</kbd></dd><dt>Close dialog</dt><dd><kbd>Esc</kbd></dd></dl></section>
+    <p id="dialog-error" role="alert" hidden></p>
+  </dialog>
+</body>
+</html>

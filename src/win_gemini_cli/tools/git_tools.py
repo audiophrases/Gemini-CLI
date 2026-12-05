@@ -5,31 +5,33 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Any
 
 from ..models import ExecutionContext, RiskLevel, ToolExecutionOutput, ToolSpec
 from .common import fail, get_bool, get_int, get_str, resolve_windows_path
 
 
-def _run_git(args: list[str], cwd: Path, timeout_sec: int = 30) -> tuple[int, str, str]:
+def _run_git(args: list[str], cwd: Path, timeout_sec: int = 30, *, output_limit: int | None = None) -> tuple[int, str, str]:
     git_exe = shutil.which("git")
     if not git_exe:
         raise FileNotFoundError("Git executable ('git') was not found on PATH.")
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
-    proc = subprocess.run(
-        [git_exe, *args],
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    # A history diff can span the whole repository. Spool it and read just the preview.
+    output = nullcontext(None) if output_limit is None else TemporaryFile("w+", encoding="utf-8", errors="replace")
+    with output as spool:
+        proc = subprocess.run(
+            [git_exe, *args], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+            stdout=spool if spool is not None else subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout_sec,
+        )
+        if spool is not None:
+            spool.seek(0)
+            return proc.returncode, spool.read(output_limit + 1), proc.stderr
+        return proc.returncode, proc.stdout, proc.stderr
 
 
 def _resolve_repo_dir(args: dict[str, Any], ctx: ExecutionContext) -> Path:

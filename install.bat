@@ -33,7 +33,7 @@ goto parse_args
 :show_help
 echo Usage: install.bat [options]
 echo.
-echo   (default)      Install/reinstall gemini-cli + win-gemini globally and sync .venv.
+echo   (default)      Install the web-ai-cli, gemini-cli and win-gemini commands and sync .venv.
 echo   --update       Run 'git pull --ff-only' (if repo has remote), upgrade deps, and reinstall.
 echo   --pull         Run 'git pull --ff-only' before reinstalling.
 echo   --upgrade      Allow dependency upgrades during sync/install.
@@ -171,6 +171,8 @@ echo ============================================================
 if "%GLOBAL_INSTALL%"=="1" (
     echo - Run from ANY folder/repo ^(new terminal if first install^):
     echo     gemini-cli
+    echo - Open source control in your browser from a Git repository:
+    echo     web-ai-cli --ui
     echo - Future one-command update from anywhere:
     echo     gemini-cli --update
     echo - Or double-click anytime:
