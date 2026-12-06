@@ -1,4 +1,4 @@
-// Content script for gemini.google.com (isolated world). It lets gemini-cli type messages into the Gemini
+// Content script for gemini.google.com (isolated world). It lets chatcode type messages into the Gemini
 // chat, and it reports each finished reply that belongs to a relay conversation, so the user no longer
 // carries text between the terminal and Chrome by hand.
 //
@@ -15,7 +15,7 @@
 
   const MSG_REPLY = 'wg:neon-reply';
   const MSG_WAKE = 'wg:wake';
-  // gemini-cli's own messages start with one of these, so a reply to them belongs to the relay.
+  // chatcode's own messages start with one of these, so a reply to them belongs to the relay.
   const RELAY_PROMPT_RE = /WIN-GEMINI-RELAY BOOTSTRAP|\|\s*win-gemini-relay\/v1\]/;
   const RELAY_REPLY_RE = /"tool_calls"|win-gemini-relay\/v1/;
   const STABLE_MS = 3000; // only used if Gemini's own "finished" markers are never seen on this page
@@ -208,7 +208,7 @@
     const { text, code_blocks } = readResponse(response);
     const promptIsRelay = RELAY_PROMPT_RE.test(promptFor(response).slice(0, 600));
     const replyIsRelay = RELAY_REPLY_RE.test(text) || code_blocks.some((block) => RELAY_REPLY_RE.test(block.code));
-    // An ordinary Gemini conversation is none of gemini-cli's business.
+    // An ordinary Gemini conversation is none of chatcode's business.
     if (!answeredSend && !promptIsRelay && !replyIsRelay) return;
     notify({
       type: MSG_REPLY,
@@ -459,7 +459,7 @@
 
   // ------------------------------------------------------------------ lifecycle
 
-  // Coming back to the Gemini tab is a good moment for the worker to reconnect to gemini-cli right away.
+  // Coming back to the Gemini tab is a good moment for the worker to reconnect to chatcode right away.
   function wake() {
     if (document.visibilityState === 'visible') notify({ type: MSG_WAKE });
   }

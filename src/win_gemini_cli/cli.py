@@ -109,7 +109,7 @@ def _print_banner(
     others: list[SessionInfo] | None = None,
 ) -> None:
     body = Text()
-    body.append("Web AI CLI ", style="bold bright_cyan")
+    body.append("chatcode ", style="bold bright_cyan")
     body.append(f"v{__version__}", style="dim")
     body.append(f"  |  Protocol: {PROTOCOL_VERSION}\n", style="dim")
     body.append("Workspace (cwd): ", style="bold")
@@ -134,7 +134,7 @@ def _print_banner(
     if bridge is not None:
         body.append(bridge.url, style="bright_white")
         if bridge.port == DEFAULT_BRIDGE_PORT:
-            hint = "waiting for the Web AI CLI Bridge extension"
+            hint = "waiting for the chatcode bridge extension"
         elif DEFAULT_BRIDGE_PORT < bridge.port < DEFAULT_BRIDGE_PORT + BRIDGE_PORT_COUNT:
             hint = "another terminal has the first port; the extension finds this one from version 0.5.0"
         else:
@@ -234,7 +234,7 @@ def _process_bridge_events(
                 on_chat_reply({**data, "provider": "web" if event.kind == "chat_reply" else "gemini"})
         elif event.kind == "connected":
             console.print(
-                f"[green]✓ Chrome extension connected[/green] [dim](Web AI CLI Bridge v{escape(str(data.get('extension_version')))})[/dim]"
+                f"[green]✓ Chrome extension connected[/green] [dim](chatcode bridge v{escape(str(data.get('extension_version')))})[/dim]"
             )
         elif event.kind == "disconnected":
             console.print("[yellow]Chrome extension disconnected.[/yellow]")
@@ -245,7 +245,7 @@ def _process_bridge_events(
             console.print(f"[red]Browser bridge refused a connection from origin {escape(origin)}.[/red]")
             if origin.startswith("chrome-extension://"):
                 console.print(
-                    "[dim]If that is your Web AI CLI Bridge extension with a modified manifest key, restart with "
+                    "[dim]If that is your chatcode bridge extension with a modified manifest key, restart with "
                     f"--bridge-allow-origin {escape(origin)}[/dim]"
                 )
         elif event.kind == "busy_rejected":
@@ -255,7 +255,7 @@ def _process_bridge_events(
             )
         elif event.kind == "protocol_mismatch":
             console.print(
-                f"[red]Chrome extension speaks {escape(repr(data.get('protocol')))}, which this gemini-cli does not support. "
+                f"[red]Chrome extension speaks {escape(repr(data.get('protocol')))}, which this version of chatcode does not support. "
                 "Reload the extension from this repo's chrome-extension/ folder.[/red]"
             )
 
@@ -379,7 +379,7 @@ class RelaySession:
     chat_log: ChatLog = field(default_factory=ChatLog)
     # The approval mode the terminal last reported. The web UI can change the mode at any time.
     mode_shown: ApprovalMode | None = None
-    # The other web-ai-cli terminals on this computer, which share the clipboard and the Chrome extension.
+    # The other chatcode terminals on this computer, which share the clipboard and the Chrome extension.
     registry: SessionRegistry | None = None
 
     def __post_init__(self) -> None:
@@ -497,7 +497,7 @@ def _other_terminals(session: RelaySession) -> list[SessionInfo]:
 
 
 def _is_for_this_terminal(session: RelaySession, tag: str | None, source: str, *, from_my_chat: bool = False) -> bool:
-    """Whether a reply from the chat should be handled here, when other web-ai-cli terminals may be running.
+    """Whether a reply from the chat should be handled here, when other chatcode terminals may be running.
 
     The clipboard and the extension's replies reach every terminal. A reply is this terminal's when it
     carries this terminal's session tag, or when no other terminal runs. Otherwise a reply tagged for a
@@ -519,7 +519,7 @@ def _is_for_this_terminal(session: RelaySession, tag: str | None, source: str, *
         else:
             folders = ", ".join(sorted({other.folder for other in others}))
             console.print(
-                "[yellow]The copied reply has no session tag for this terminal, and other web-ai-cli terminals are "
+                "[yellow]The copied reply has no session tag for this terminal, and other chatcode terminals are "
                 rf"running ({escape(folders)}), so it did not run here. Press \[p] to run it in this terminal.[/yellow]"
             )
     return False
@@ -921,7 +921,7 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
         picked = bridge.last_picked if bridge is not None else None
         if not picked:
             console.print(
-                "[yellow]No element picked yet. In Chrome, click the Web AI CLI Bridge icon → Pick an element "
+                "[yellow]No element picked yet. In Chrome, click the chatcode bridge icon → Pick an element "
                 "(or press Alt+Shift+P).[/yellow]"
             )
             return True
@@ -1042,7 +1042,7 @@ def _run_self_update(source_arg: str | None) -> int:
         proc = subprocess.run(["cmd.exe", "/c", str(installer), "--update", "--no-pause"])
         return proc.returncode
 
-    # On Windows, running gemini-cli.exe locks uv\tools\win-gemini-cli\Scripts.
+    # On Windows, running chatcode.exe locks uv\tools\win-gemini-cli\Scripts.
     # Pull git changes inline first, then hand off reinstall to a detached console after exit.
     if (source_dir / ".git").exists():
         pull = subprocess.run(["git", "-C", str(source_dir), "pull", "--ff-only"])
@@ -1052,11 +1052,11 @@ def _run_self_update(source_arg: str | None) -> int:
 
     cmd_body = f'timeout /t 1 /nobreak >nul & call "{installer}" --upgrade --no-pause || pause'
     subprocess.Popen(
-        ["cmd.exe", "/c", "start", "Gemini-CLI Update", "cmd.exe", "/c", cmd_body],
+        ["cmd.exe", "/c", "start", "chatcode update", "cmd.exe", "/c", cmd_body],
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
     )
     console.print(
-        "[green]Launched updater window so Windows unlocks gemini-cli.exe while refreshing the install.[/green]"
+        "[green]Launched updater window so Windows unlocks chatcode.exe while refreshing the install.[/green]"
     )
     return 0
 
@@ -1123,11 +1123,11 @@ def _start_bridge(args: argparse.Namespace, ctx: ExecutionContext) -> BrowserBri
     except OSError as exc:
         if fixed:
             where, fix = (f"127.0.0.1:{args.bridge_port}",
-                          "Is another web-ai-cli using it? Leave out --bridge-port to take the next free port.")
+                          "Is another chatcode terminal using it? Leave out --bridge-port to take the next free port.")
         else:
             last = DEFAULT_BRIDGE_PORT + BRIDGE_PORT_COUNT - 1
             where, fix = (f"any port from 127.0.0.1:{DEFAULT_BRIDGE_PORT} to {last}",
-                          f"Close a web-ai-cli terminal, or use --bridge-port with a free port and set it as the "
+                          f"Close a chatcode terminal, or use --bridge-port with a free port and set it as the "
                           "first port in the extension's popup.")
         console.print(f"[yellow]Chrome bridge off: cannot listen on {where} ({escape(str(exc.strerror or exc))}). {fix}[/yellow]")
         return None
@@ -1291,7 +1291,7 @@ def _chat_url(value: str) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="web-ai-cli" if Path(sys.argv[0]).stem == "web-ai-cli" else "gemini-cli",
+        prog="chatcode",
         description="Use Windows tools from any web chat through the clipboard or an optional browser adapter.",
     )
     parser.add_argument("-t", "--task", default=None, help="Initial task to embed into the relay bootstrap prompt.")
@@ -1351,7 +1351,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--print-tools", action="store_true", help="Print available Windows tools and exit.")
     parser.add_argument("--print-prompt", action="store_true", help="Print the Turn-0 bootstrap prompt and exit.")
-    parser.add_argument("--update", action="store_true", help="Pull/reinstall latest gemini-cli via install.bat.")
+    parser.add_argument("--update", action="store_true", help="Pull and reinstall the latest chatcode via install.bat.")
     parser.add_argument("--source", default=None, help="Optional source directory for --update.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser

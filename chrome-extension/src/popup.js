@@ -1,7 +1,7 @@
 import { MSG, errorMessage } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
-const TITLES = { connected: 'Connected to web-ai-cli', connecting: 'Connecting…', disconnected: 'Not connected' };
+const TITLES = { connected: 'Connected to chatcode', connecting: 'Connecting…', disconnected: 'Not connected' };
 
 let status = null;
 let lastPicked = null;
@@ -89,8 +89,8 @@ function renderPicked() {
   $('picked-text').hidden = !element.text;
   const connected = status?.state === 'connected';
   $('send-picked').disabled = !connected;
-  $('send-picked').textContent = sent ? 'Send again' : connectedCount() > 1 ? 'Send to the terminals' : 'Send to web-ai-cli';
-  $('picked-sent').textContent = sent ? 'Sent ✓' : connected ? '' : 'Not sent: web-ai-cli is offline';
+  $('send-picked').textContent = sent ? 'Send again' : connectedCount() > 1 ? 'Send to the terminals' : 'Send to chatcode';
+  $('picked-sent').textContent = sent ? 'Sent ✓' : connected ? '' : 'Not sent: chatcode is offline';
 }
 
 async function loadLastPicked() {

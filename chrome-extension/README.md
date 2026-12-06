@@ -1,30 +1,30 @@
-# Web AI CLI Bridge (Chrome extension)
+# chatcode bridge (Chrome extension)
 
-Connects your Chrome to the local `gemini-cli` relay over a localhost WebSocket. With several terminals running, it connects to each of them (see [Several terminals](#several-terminals)).
+Connects your Chrome to the local `chatcode` relay over a localhost WebSocket. With several terminals running, it connects to each of them (see [Several terminals](#several-terminals)).
 
-- **Gemini autopilot:** `gemini-cli` types its messages (bootstrap prompt, tool results, your follow-up tasks) into the Gemini chat itself, and the extension reports each of Neon's finished replies back to it. No more copying and pasting between the terminal and Chrome.
-- **Element picking:** pick an element (toolbar popup or **Alt+Shift+P**) and press **[e]** in `gemini-cli` to put its details in Gemini's prompt box.
+- **Gemini autopilot:** `chatcode` types its messages (bootstrap prompt, tool results, your follow-up tasks) into the Gemini chat itself, and the extension reports each of Neon's finished replies back to it. No more copying and pasting between the terminal and Chrome.
+- **Element picking:** pick an element (toolbar popup or **Alt+Shift+P**) and press **[e]** in `chatcode` to put its details in Gemini's prompt box.
 - **Browser tools:** Neon can call `browser_tabs`, `browser_query`, `browser_inspect` and `browser_pick` like any other relay tool.
 
 ## Install (unpacked)
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and choose this `chrome-extension/` folder.
-3. Check that the ID is `jfhjphlnkfcilhmaibgmbecopnpndnij`. The `key` in `manifest.json` pins it, and `gemini-cli` only accepts connections from that origin.
+3. Check that the ID is `jfhjphlnkfcilhmaibgmbecopnpndnij`. The `key` in `manifest.json` pins it, and `chatcode` only accepts connections from that origin.
 4. Reload any Gemini tab that was already open, so it gets the extension's Gemini scripts.
 5. Optional: to inspect `file://` pages, open the extension's **Details** and enable **Allow access to file URLs**.
 
-**Updating:** after pulling a new version, click the extension's reload icon in `chrome://extensions`, reload your Gemini tabs, and re-run `install.bat` so `gemini-cli` matches (its banner shows its version).
+**Updating:** after pulling a new version, click the extension's reload icon in `chrome://extensions`, reload your Gemini tabs, and re-run `install.bat` so `chatcode` matches (its banner shows its version).
 
 ## Choose the destination
 
-`web-ai-cli` uses the clipboard by default, even with the extension connected. Start `web-ai-cli --chat-url URL` to automate a selected HTTP or HTTPS chat. The extension opens a tab at that address and returns new assistant messages for CLI submissions. The [CLI guide](../README.md#choose-a-chat) lists selector overrides and the image fallback.
+`chatcode` uses the clipboard by default, even with the extension connected. Start `chatcode --chat-url URL` to automate a selected HTTP or HTTPS chat. The extension opens a tab at that address and returns new assistant messages for CLI submissions. The [CLI guide](../README.md#choose-a-chat) lists selector overrides and the image fallback.
 
 ## Use the built-in Gemini adapter
 
 1. Make sure Chrome is signed in to Gemini and the mode picker shows the model you want (for example Neon).
-2. Start `web-ai-cli --gemini` in a terminal and type your first task. If the extension is still connecting, switch to your Gemini tab or click the extension icon. Press any key to use the clipboard instead.
-3. `gemini-cli` opens a new Gemini chat (it reuses a blank one if one is open) and sends the bootstrap prompt with your task.
+2. Start `chatcode --gemini` in a terminal and type your first task. If the extension is still connecting, switch to your Gemini tab or click the extension icon. Press any key to use the clipboard instead.
+3. `chatcode` opens a new Gemini chat (it reuses a blank one if one is open) and sends the bootstrap prompt with your task.
 4. From then on it runs by itself. Neon's tool calls run in the terminal; `[write]`, `[exec]` and `[desktop]` calls still wait for your approval, in the terminal or in the web UI's chat (`--mode auto` asks only for calls with a safety warning). The results are typed back into the same chat. When Neon answers without a tool call, the terminal shows the answer.
 5. Press **[t]** in the terminal for a follow-up task, or just type in the Gemini chat yourself: when Neon answers with a tool call, it's picked up either way.
 
@@ -76,18 +76,18 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
 
 | Where | Setting |
 | --- | --- |
-| `gemini-cli --bridge-port N` (or `WIN_GEMINI_BRIDGE_PORT`) | A fixed port to listen on. Without it, each terminal takes the first free port from `17337` to `17346`. The popup's **Connection** sets the first of the 10 ports the extension tries; change it only for a port outside that range. |
-| `gemini-cli --no-autopilot` | Keep the extension for picking and browser tools only; relay messages through the clipboard. |
-| `gemini-cli --max-auto-turns N` | Pause the autopilot after N tool-result turns in a row without you (default 30). **[g]** resumes it. |
-| `gemini-cli --no-bridge` | Don't listen at all. The `browser_*` tools then report that the bridge is off. |
-| `gemini-cli --bridge-allow-origin chrome-extension://<id>` | Trust another extension ID, for example if you change the manifest `key`. |
+| `chatcode --bridge-port N` (or `WIN_GEMINI_BRIDGE_PORT`) | A fixed port to listen on. Without it, each terminal takes the first free port from `17337` to `17346`. The popup's **Connection** sets the first of the 10 ports the extension tries; change it only for a port outside that range. |
+| `chatcode --no-autopilot` | Keep the extension for picking and browser tools only; relay messages through the clipboard. |
+| `chatcode --max-auto-turns N` | Pause the autopilot after N tool-result turns in a row without you (default 30). **[g]** resumes it. |
+| `chatcode --no-bridge` | Don't listen at all. The `browser_*` tools then report that the bridge is off. |
+| `chatcode --bridge-allow-origin chrome-extension://<id>` | Trust another extension ID, for example if you change the manifest `key`. |
 
 ## Security and privacy
 
-- `gemini-cli` binds `127.0.0.1` only, with an exclusive port bind on Windows.
+- `chatcode` binds `127.0.0.1` only, with an exclusive port bind on Windows.
 - Handshakes without the pinned `chrome-extension://…` origin get HTTP 403. Web pages can't forge that header, and DNS-rebinding pages present their own origin. Rejected origins are reported once in the terminal.
 - Each terminal serves one Chrome profile at a time. A second profile is refused with close code 4002. To use two profiles, give each its own first port in the popup and start each terminal with a matching `--bridge-port`.
-- **What the Gemini script reports:** only finished replies that belong to the relay: replies to a message `gemini-cli` sent, replies to a prompt starting with one of the relay's own headers, and replies containing relay tool-call JSON. Your other Gemini conversations are never sent to `gemini-cli`. Chats that load from history are never replayed, and `gemini-cli` ignores replies that finished before it started.
+- **What the Gemini script reports:** only finished replies that belong to the relay: replies to a message `chatcode` sent, replies to a prompt starting with one of the relay's own headers, and replies containing relay tool-call JSON. Your other Gemini conversations are never sent to `chatcode`. Chats that load from history are never replayed, and `chatcode` ignores replies that finished before it started.
 - The same tool-call JSON arriving from both the Gemini tab and the clipboard (if you also click Copy) runs only once.
 - To keep a runaway loop in check, the autopilot pauses after `--max-auto-turns` turns in a row, and malformed JSON gets at most 3 automatic correction requests.
 - On other sites, nothing is injected until it's needed. The inspector runs in Chrome's isolated world, in the top frame only.
@@ -96,11 +96,11 @@ The default target is usually the Gemini chat itself, so Neon should call `brows
   - attributes named like tokens, CSRF, secrets, nonces or API keys;
   - the bodies of `<script>` and `<style>`;
   - SVG internals (dropped to save space).
-- `<all_urls>` host access is what lets `gemini-cli` query a tab you didn't just click. Picks and queries still only happen when you or Neon ask for one.
+- `<all_urls>` host access is what lets `chatcode` query a tab you didn't just click. Picks and queries still only happen when you or Neon ask for one.
 
 ## Several terminals
 
-Each `gemini-cli` terminal listens on the first free port from 17337 to 17346, and the extension keeps a connection to every terminal it finds there. It finds a newly started terminal within about 30 seconds, or right away when you open the popup or switch back to a Gemini tab. The popup lists the terminals by folder, with the chat each one last typed into. Hover over one to see its session tag.
+Each `chatcode` terminal listens on the first free port from 17337 to 17346, and the extension keeps a connection to every terminal it finds there. It finds a newly started terminal within about 30 seconds, or right away when you open the popup or switch back to a Gemini tab. The popup lists the terminals by folder, with the chat each one last typed into. Hover over one to see its session tag.
 
 - A message from a terminal goes to that terminal's chat tab. A terminal with no chat yet never gets a tab that another terminal is using.
 - Every finished relay reply goes to every terminal. Each terminal keeps only replies tagged with its session, or untagged replies from its own chat tab. The [CLI guide](../README.md#several-terminals) explains session tags.
@@ -118,14 +118,14 @@ Each `gemini-cli` terminal listens on the first free port from 17337 to 17346, a
 
 ## Wire protocol (`win-gemini-bridge/v1`)
 
-Before each connection attempt, the extension sends a plain `GET /probe`, which `gemini-cli` answers with the protocol name. It opens the WebSocket only if that succeeds, because Chrome lists every refused WebSocket on the extension's Errors page while a refused `fetch` stays silent. The probe also lets the popup tell "not running" apart from "wrong extension ID" and "port taken by another program". Chrome sends no `Origin` header on an extension's `fetch`, so the probe identifies the extension with an `X-Win-Gemini-Extension` header instead. That header is honoured only on `/probe`; the WebSocket handshake still requires the real `Origin`.
+Before each connection attempt, the extension sends a plain `GET /probe`, which `chatcode` answers with the protocol name. It opens the WebSocket only if that succeeds, because Chrome lists every refused WebSocket on the extension's Errors page while a refused `fetch` stays silent. The probe also lets the popup tell "not running" apart from "wrong extension ID" and "port taken by another program". Chrome sends no `Origin` header on an extension's `fetch`, so the probe identifies the extension with an `X-Win-Gemini-Extension` header instead. That header is honoured only on `/probe`; the WebSocket handshake still requires the real `Origin`.
 
 The protocol uses one JSON object per text frame. `src/win_gemini_cli/bridge.py` has the full description; in short:
 
 - **CLI → extension:** `welcome` (with the terminal's `folder` and `session` tag), then `request {id, method, params}` with methods `tabs.list`, `dom.query`, `dom.inspect`, `dom.pick`, and (feature `neon`) `neon.send` and `neon.status`. `info {folder, session}` reports a folder change. An older extension ignores both fields and `info`.
 - **Extension → CLI:** `hello` (with `features`), then `response {id, ok, result|error}`, `event element_picked {tab, element}`, `event neon_reply {tab, chat_path, text, code_blocks, …}`, and a `ping` every 20 s, which keeps the MV3 service worker alive.
 
-New abilities are announced in `hello.features` rather than by bumping the protocol: an older extension answers unknown methods with an error (so `gemini-cli` falls back to the clipboard), and an older `gemini-cli` ignores events it doesn't know.
+New abilities are announced in `hello.features` rather than by bumping the protocol: an older extension answers unknown methods with an error (so `chatcode` falls back to the clipboard), and an older `chatcode` ignores events it doesn't know.
 
 The `neon_images` feature lets `neon.send` carry JPEG previews separately from its text. On success the tab returns the number of images in the submission.
 

@@ -3,7 +3,7 @@
 
 export const BRIDGE_PROTOCOL = 'win-gemini-bridge/v1';
 export const DEFAULT_PORT = 17337;
-// Each web-ai-cli terminal takes the first free port of PORT_COUNT ports from the first port, and the
+// Each chatcode terminal takes the first free port of PORT_COUNT ports from the first port, and the
 // extension connects to every terminal it finds there.
 export const PORT_COUNT = 10;
 // Plain-HTTP health check answered with BRIDGE_PROTOCOL; probing first keeps refused WebSocket
@@ -21,7 +21,7 @@ export const MSG = {
   status: 'wg:status',            // SW -> popup broadcast
   getStatus: 'wg:get-status',     // popup -> SW
   startPick: 'wg:start-pick',     // popup -> SW
-  sendPicked: 'wg:send-picked',   // popup -> SW: resend the last pick to gemini-cli
+  sendPicked: 'wg:send-picked',   // popup -> SW: resend the last pick to chatcode
   reconnect: 'wg:reconnect',      // popup -> SW
   setPort: 'wg:set-port',         // popup -> SW
   picked: 'wg:picked',            // content script -> SW
@@ -30,7 +30,7 @@ export const MSG = {
   wake: 'wg:wake',                // Gemini content script -> SW: the user is back on Gemini, reconnect now
 };
 
-// What this extension can do beyond the browser_* tools, announced to gemini-cli in its hello message.
+// What this extension can do beyond the browser_* tools, announced to chatcode in its hello message.
 export const FEATURES = ['neon', 'neon_images', 'web_chat'];
 
 export function errorMessage(err) {

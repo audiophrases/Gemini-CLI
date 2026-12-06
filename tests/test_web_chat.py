@@ -101,7 +101,7 @@ def test_extension_routes_two_turns_after_chat_url_changes(tmp_path):
 
 
 def test_one_extension_serves_two_terminals_each_with_its_own_chat(tmp_path):
-    # Two terminals, as two web-ai-cli processes would start them: the second takes the next free port.
+    # Two terminals, as two chatcode processes would start them: the second takes the next free port.
     first = BrowserBridge(port=0, chat_provider="web", folder="D:/first", session="first-0001")
     first.start()
     second = BrowserBridge(port=first.port, port_count=BRIDGE_PORT_COUNT, chat_provider="web",

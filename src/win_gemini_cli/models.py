@@ -1,4 +1,4 @@
-"""Shared data structures for the Win-Gemini Clipboard Relay."""
+"""Shared data structures for the chatcode relay."""
 
 from __future__ import annotations
 

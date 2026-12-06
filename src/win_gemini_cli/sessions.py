@@ -1,4 +1,4 @@
-"""The web-ai-cli terminals running on this computer, and the session tag that names each one.
+"""The chatcode terminals running on this computer, and the session tag that names each one.
 
 Every terminal watches the same clipboard, and the Chrome extension reports every relay reply to every
 terminal it is connected to. The chat therefore puts the terminal's session tag in its tool-call JSON, and

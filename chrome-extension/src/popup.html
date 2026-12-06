@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light dark">
-  <title>Web AI CLI Bridge</title>
+  <title>chatcode bridge</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <header class="head">
     <img src="../icons/icon32.png" alt="" width="20" height="20">
-    <h1>Web AI CLI Bridge</h1>
+    <h1>chatcode bridge</h1>
     <span class="version" id="version"></span>
   </header>
 
@@ -35,7 +35,7 @@
     <p class="picked-text" id="picked-text"></p>
     <div class="row">
       <button type="button" id="copy-selector">Copy selector</button>
-      <button type="button" id="send-picked">Send to web-ai-cli</button>
+      <button type="button" id="send-picked">Send to chatcode</button>
       <span class="sent" id="picked-sent"></span>
     </div>
   </section>
@@ -49,7 +49,7 @@
       <button type="submit">Save</button>
       <button type="button" id="reconnect">Reconnect</button>
     </form>
-    <p class="hint" id="port-hint">Each <code>web-ai-cli</code> terminal listens on the first free port of the range, and this extension connects to all of them. Change the first port only if you start <code>web-ai-cli</code> with <code>--bridge-port</code>.</p>
+    <p class="hint" id="port-hint">Each <code>chatcode</code> terminal listens on the first free port of the range, and this extension connects to all of them. Change the first port only if you start <code>chatcode</code> with <code>--bridge-port</code>.</p>
   </details>
 
   <script type="module" src="popup.js"></script>

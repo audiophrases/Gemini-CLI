@@ -99,7 +99,7 @@ class WorkspaceRequest(BaseHTTPRequestHandler):
             if data is None:
                 return None
             if chat is None:
-                return self.respond(409, {"error": "Chat needs a relay session. Run web-ai-cli and press W."})
+                return self.respond(409, {"error": "Chat needs a relay session. Run chatcode and press W."})
             if path == "/api/chat/approval":
                 entry_id, decision = data.get("id"), data.get("decision")
                 if type(entry_id) is not int or not isinstance(decision, str):

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .. import __version__
 from ..models import ExecutionContext, RiskLevel, ToolExecutionOutput, ToolSpec
 from .common import fail, get_int, get_str
 
@@ -25,7 +26,7 @@ def handle_web_fetch(args: dict[str, Any], ctx: ExecutionContext) -> ToolExecuti
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return fail("URL must start with http:// or https:// and include a valid host.")
 
-    headers = {"User-Agent": "win-gemini-cli/0.1"}
+    headers = {"User-Agent": f"chatcode/{__version__}"}
     is_loopback = (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
     try:
         with httpx.Client(

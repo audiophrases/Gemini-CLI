@@ -1,4 +1,4 @@
-"""Tests for session tags and the registry of running web-ai-cli terminals."""
+"""Tests for session tags and the registry of running chatcode terminals."""
 
 from __future__ import annotations
 

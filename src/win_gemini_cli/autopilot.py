@@ -154,7 +154,7 @@ class ChatAutopilot:
             params.update(url=self.chat_url, selectors=self.selectors, delivery_id=uuid4().hex)
         if images:
             if not self.bridge.supports(IMAGE_FEATURE):
-                raise BridgeError("Reload the updated Web AI CLI Bridge extension to send image previews.")
+                raise BridgeError("Reload the updated chatcode bridge extension to send image previews.")
             attachments = []
             remaining = MAX_IMAGE_BATCH_BYTES
             for path in images:
@@ -204,7 +204,7 @@ class ChatAutopilot:
             self.chat_path = str(data.get("chat_path") or "") or None
 
     def is_stale(self, data: dict[str, Any]) -> bool:
-        """A reply that finished before this gemini-cli started belongs to an earlier session."""
+        """A reply that finished before this terminal started belongs to an earlier session."""
         finished_ms = data.get("finished_at")
         return isinstance(finished_ms, (int, float)) and finished_ms / 1000 < self.started_at - 1
 

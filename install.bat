@@ -33,19 +33,19 @@ goto parse_args
 :show_help
 echo Usage: install.bat [options]
 echo.
-echo   (default)      Install the web-ai-cli, gemini-cli and win-gemini commands and sync .venv.
+echo   (default)      Install the chatcode command and sync .venv.
 echo   --update       Run 'git pull --ff-only' (if repo has remote), upgrade deps, and reinstall.
 echo   --pull         Run 'git pull --ff-only' before reinstalling.
 echo   --upgrade      Allow dependency upgrades during sync/install.
 echo   --editable     Install global tool in editable mode pointing to this folder.
 echo   --local-only   Only sync local .venv ^(skip global PATH tool install^).
-echo   --uninstall    Remove global gemini-cli / win-gemini tool installation.
+echo   --uninstall    Remove the global chatcode command.
 echo   --no-pause     Exit without waiting for a keypress at the end.
 exit /b 0
 
 :args_done
 echo ============================================================
-echo   Gemini-CLI ^(Win-Gemini Relay^) - Installer / Updater
+echo   chatcode - Installer / Updater
 echo ============================================================
 echo Project directory: "%PROJ_DIR%"
 echo.
@@ -82,7 +82,7 @@ echo [1/5] Found uv: "%UV_EXE%"
 
 :: Optional uninstall branch
 if not "%DO_UNINSTALL%"=="1" goto step_git_pull
-echo [Uninstall] Removing global win-gemini-cli tool...
+echo [Uninstall] Removing the global chatcode command...
 "%UV_EXE%" tool uninstall win-gemini-cli
 if errorlevel 1 goto fail
 echo Uninstalled successfully.
@@ -130,7 +130,8 @@ if errorlevel 1 (
     goto fail
 )
 
-:: 4. Install or refresh global gemini-cli + win-gemini on user PATH
+:: 4. Install or refresh the global chatcode command on the user PATH (this also removes the old
+::    web-ai-cli, gemini-cli and win-gemini commands)
 :step_global
 echo.
 if not "%GLOBAL_INSTALL%"=="1" (
@@ -138,19 +139,19 @@ if not "%GLOBAL_INSTALL%"=="1" (
     goto step_verify
 )
 
-echo [4/5] Installing/updating global commands ^(gemini-cli, win-gemini^)...
+echo [4/5] Installing/updating the global chatcode command...
 set "TOOL_FLAGS=--force --reinstall-package win-gemini-cli"
 if "%DO_UPGRADE%"=="1" set "TOOL_FLAGS=--force --upgrade"
 if "%USE_EDITABLE%"=="1" set "TOOL_FLAGS=%TOOL_FLAGS% --editable"
 "%UV_EXE%" tool install %TOOL_FLAGS% "%PROJ_DIR%"
 if errorlevel 1 (
     echo ERROR: Global tool install failed.
-    echo If gemini-cli is currently running in another terminal, press [q] to close it and retry.
+    echo If chatcode ^(or an older web-ai-cli or gemini-cli^) is running in another terminal, press [q] there and retry.
     goto fail
 )
 "%UV_EXE%" tool update-shell >nul 2>nul
 
-:: Record source folder so `gemini-cli --update` works from anywhere later
+:: Record source folder so `chatcode --update` works from anywhere later
 if not exist "%DATA_DIR%" mkdir "%DATA_DIR%" >nul 2>nul
 echo %PROJ_DIR%> "%DATA_DIR%\source_dir.txt"
 
@@ -158,7 +159,7 @@ echo %PROJ_DIR%> "%DATA_DIR%\source_dir.txt"
 :step_verify
 echo.
 echo [5/5] Verifying installation...
-"%UV_EXE%" run --no-dev --project "%PROJ_DIR%" gemini-cli --version
+"%UV_EXE%" run --no-dev --project "%PROJ_DIR%" chatcode --version
 if errorlevel 1 (
     echo ERROR: Verification failed.
     goto fail
@@ -170,16 +171,16 @@ echo   Installation / Update Complete!
 echo ============================================================
 if "%GLOBAL_INSTALL%"=="1" (
     echo - Run from ANY folder/repo ^(new terminal if first install^):
-    echo     gemini-cli
+    echo     chatcode
     echo - Open source control in your browser from a Git repository:
-    echo     web-ai-cli --ui
+    echo     chatcode --ui
     echo - Future one-command update from anywhere:
-    echo     gemini-cli --update
+    echo     chatcode --update
     echo - Or double-click anytime:
     echo     "%PROJ_DIR%\install.bat"
 ) else (
     echo - Launch directly from folder:
-    echo     "%PROJ_DIR%\win_gemini_cli.bat"
+    echo     "%PROJ_DIR%\chatcode.bat"
 )
 
 :: Chrome extension: Chrome does not let scripts install extensions, so guide the one-time manual step.
@@ -187,7 +188,7 @@ set "EXT_DIR=%PROJ_DIR%\chrome-extension"
 if not exist "%EXT_DIR%\manifest.json" goto extension_done
 echo.
 echo ------------------------------------------------------------
-echo   Chrome extension ^(Web AI CLI Bridge^)
+echo   Chrome extension ^(chatcode bridge^)
 echo ------------------------------------------------------------
 if "%DO_GIT_PULL%"=="1" goto extension_update
 if "%DO_UPGRADE%"=="1" goto extension_update

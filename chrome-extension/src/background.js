@@ -1,4 +1,4 @@
-// Service worker: keeps a WebSocket open to every web-ai-cli terminal on 127.0.0.1, answers their DOM
+// Service worker: keeps a WebSocket open to every chatcode terminal on 127.0.0.1, answers their DOM
 // requests, runs the element picker (started from the popup, the keyboard shortcut, or browser_pick), and
 // relays messages to and from the Gemini chat (src/neon.js) so the user does not copy and paste them.
 import {
@@ -24,7 +24,7 @@ const MAX_RETRY_MS = 10_000;
 const MAX_PICK_TIMEOUT_MS = 5 * 60_000;
 const EXT_VERSION = chrome.runtime.getManifest().version;
 
-// ---------------------------------------------------------------------------- connections to web-ai-cli
+// ---------------------------------------------------------------------------- connections to chatcode
 
 // Each terminal listens on the first free port of PORT_COUNT ports from the first port (stored in the
 // popup's settings), so the worker keeps one link per port and connects wherever a terminal listens.
@@ -98,7 +98,7 @@ async function connectAll({ now = false } = {}) {
   );
 }
 
-// Ask over plain HTTP whether web-ai-cli is listening. Chrome records every refused WebSocket as an
+// Ask over plain HTTP whether chatcode is listening. Chrome records every refused WebSocket as an
 // error on chrome://extensions, but a refused fetch is silent, so only open the socket once this passes.
 // Returns null when it is safe to connect, otherwise { text, problem }: problem marks a refusal to show,
 // unlike a port where nothing listens.
@@ -112,24 +112,24 @@ async function probe(port) {
       signal: AbortSignal.timeout(3000),
     });
   } catch {
-    return { text: `web-ai-cli is not running on port ${port}.`, problem: false };
+    return { text: `chatcode is not running on port ${port}.`, problem: false };
   }
   const body = (await response.text().catch(() => '')).trim();
   if (response.status === 403) {
     return {
-      text: `web-ai-cli on port ${port} refused this extension (${origin}). Start it with --bridge-allow-origin ${origin}.`,
+      text: `chatcode on port ${port} refused this extension (${origin}). Start it with --bridge-allow-origin ${origin}.`,
       problem: true,
     };
   }
   if (!response.ok || !body.startsWith('win-gemini-bridge/')) {
     // Terminals skip a port another program holds, so only the first port is worth a warning.
     return {
-      text: `Port ${port} is used by another program (HTTP ${response.status}). Choose another first port below, and start web-ai-cli with --bridge-port set to it.`,
+      text: `Port ${port} is used by another program (HTTP ${response.status}). Choose another first port below, and start chatcode with --bridge-port set to it.`,
       problem: port === firstPort,
     };
   }
   if (body !== BRIDGE_PROTOCOL) {
-    return { text: `web-ai-cli on port ${port} speaks ${body}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`, problem: true };
+    return { text: `chatcode on port ${port} speaks ${body}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`, problem: true };
   }
   return null;
 }
@@ -151,7 +151,7 @@ async function openSocket(link) {
     return;
   }
   link.socket = socket;
-  setLinkState(link, 'connecting', `Connecting to web-ai-cli on port ${link.port}…`);
+  setLinkState(link, 'connecting', `Connecting to chatcode on port ${link.port}…`);
 
   socket.addEventListener('open', () => {
     if (link.socket !== socket) return;
@@ -181,7 +181,7 @@ function onSocketMessage(link, socket, raw) {
       setLinkState(
         link,
         'disconnected',
-        `web-ai-cli on port ${link.port} speaks ${msg.protocol}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`,
+        `chatcode on port ${link.port} speaks ${msg.protocol}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`,
         true,
       );
       socket.close(CLOSE_PROTOCOL_MISMATCH, 'protocol mismatch');
@@ -226,7 +226,7 @@ function onSocketClose(link, socket, event) {
     'disconnected',
     wasConnected
       ? `The terminal on port ${link.port} closed the connection (it may have exited).`
-      : `Could not reach web-ai-cli on port ${link.port}.`,
+      : `Could not reach chatcode on port ${link.port}.`,
   );
   scheduleRetry(link);
 }
@@ -238,7 +238,7 @@ function forgetSocket(link) {
   link.pendingChat = null;
   link.held = [];
   clearInterval(link.keepAlive);
-  if (pick?.origin === 'request' && pick.link === link) cancelPick('web-ai-cli disconnected.');
+  if (pick?.origin === 'request' && pick.link === link) cancelPick('chatcode disconnected.');
 }
 
 function scheduleRetry(link) {
@@ -273,8 +273,8 @@ function statusDetail(all, connected) {
   if (connected.length > 1) return 'Each terminal runs only the tool calls from its own chat.';
   const refused = all.find((link) => link.problem);
   if (refused) return refused.detail;
-  if (all.some((link) => link.state === 'connecting')) return 'Connecting to web-ai-cli…';
-  return `web-ai-cli is not running on ports ${firstPort}–${lastPort()}. Start it in a terminal; this reconnects automatically.`;
+  if (all.some((link) => link.state === 'connecting')) return 'Connecting to chatcode…';
+  return `chatcode is not running on ports ${firstPort}–${lastPort()}. Start it in a terminal; this reconnects automatically.`;
 }
 
 function statusSnapshot() {
@@ -315,7 +315,7 @@ function refreshStatus() {
   const count = status.terminals.filter((terminal) => terminal.state === 'connected').length;
   chrome.action.setBadgeText({ text: pick ? 'PICK' : count > 1 ? String(count) : count ? 'ON' : '' });
   chrome.action.setBadgeBackgroundColor({ color: pick ? '#b45309' : '#15803d' });
-  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${status.detail}` });
+  chrome.action.setTitle({ title: `chatcode bridge: ${status.detail}` });
   // Rejects when no popup is open to receive it; that is fine.
   chrome.runtime.sendMessage({ type: MSG.status, status }).catch(() => {});
 }
@@ -335,11 +335,11 @@ async function refreshChatTitles() {
 function flashBadgeError(message) {
   chrome.action.setBadgeText({ text: '!' });
   chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' });
-  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${message}` });
+  chrome.action.setTitle({ title: `chatcode bridge: ${message}` });
   setTimeout(refreshStatus, 4000);
 }
 
-// ---------------------------------------------------------------------------- requests from web-ai-cli
+// ---------------------------------------------------------------------------- requests from chatcode
 
 // Each handler gets the request's parameters and the link of the terminal that asked.
 const METHODS = {
@@ -578,7 +578,7 @@ async function neonTargetTab({ tab_id: tabId, chat_path: expectedPath, new_chat:
   if (!tabs.length) throw new Error(`No Gemini tab is open. Open ${GEMINI_ORIGIN}/app in Chrome.`);
   const free = tabs.filter((tab) => !chatOwner(tab, link));
   if (!free.length) {
-    throw new Error('Every open Gemini tab shows the chat of another web-ai-cli terminal. Press [b] in this terminal to start a new chat.');
+    throw new Error('Every open Gemini tab shows the chat of another chatcode terminal. Press [b] in this terminal to start a new chat.');
   }
   const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   return free.find((tab) => tab.id === focused?.id) || free[0];
@@ -770,9 +770,9 @@ async function rememberPick(result, sent) {
 async function resendLastPick() {
   const { lastPicked } = await chrome.storage.session.get('lastPicked');
   if (!lastPicked) throw new Error('Nothing has been picked yet.');
-  if (!connectedLinks().length) throw new Error('web-ai-cli is not connected.');
+  if (!connectedLinks().length) throw new Error('chatcode is not connected.');
   const { tab, element } = lastPicked;
-  if (!deliverUserPick({ tab, element })) throw new Error('Sending failed; web-ai-cli may have just disconnected.');
+  if (!deliverUserPick({ tab, element })) throw new Error('Sending failed; chatcode may have just disconnected.');
 }
 
 // Follow the user to whichever tab they activate, and re-arm after the page navigates.

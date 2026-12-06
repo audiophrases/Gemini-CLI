@@ -1,4 +1,4 @@
-// Injected on demand by the Web AI CLI Bridge service worker into a tab's top frame (isolated world).
+// Injected on demand by the chatcode bridge service worker into a tab's top frame (isolated world).
 // Defines globalThis.__winGeminiInspector.run(command, params) once per page and extension version;
 // re-injection is a no-op. Everything returned is structured-cloneable and has secrets (passwords,
 // hidden fields, tokens, script bodies) redacted before it leaves the page.
@@ -395,7 +395,7 @@
     const { banner } = picker.ui;
     banner.replaceChildren();
     const lead = document.createElement('b');
-    lead.textContent = origin === 'request' ? 'gemini-cli is waiting for you to pick an element' : 'Pick an element for gemini-cli';
+    lead.textContent = origin === 'request' ? 'chatcode is waiting for you to pick an element' : 'Pick an element for chatcode';
     banner.append(lead, ' · click to choose · ↑ ↓ parent / child · Enter confirms · Esc cancels');
   }
 

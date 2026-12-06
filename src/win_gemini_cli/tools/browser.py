@@ -1,4 +1,4 @@
-"""Chrome DOM inspection tools, served by the Web AI CLI Bridge extension over the localhost bridge."""
+"""Chrome DOM inspection tools, served by the chatcode bridge extension over the localhost bridge."""
 
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def format_picked_element_message(picked: dict[str, Any]) -> str:
 def _require_bridge(ctx: ExecutionContext) -> BrowserBridge:
     if ctx.bridge is None:
         raise BridgeError(
-            "The Chrome browser bridge is off in this gemini-cli session "
+            "The Chrome browser bridge is off in this chatcode session "
             "(it was started with --no-bridge, or its localhost port was already in use)."
         )
     return ctx.bridge

@@ -308,7 +308,7 @@ def test_replies_are_ignored_when_stale_or_with_the_autopilot_off(tmp_path: Path
 
 
 def test_send_failure_falls_back_to_the_clipboard(tmp_path: Path, clipboard_spy: list[str], capsys):
-    bridge = FakeNeonBridge(fail="The Gemini tab gemini-cli was using now shows a different chat.")
+    bridge = FakeNeonBridge(fail="The Gemini tab chatcode was using now shows a different chat.")
     session = _session(tmp_path, bridge)
     cli._handle_chat_reply(session, _reply("", CALL_JSON))
     assert len(bridge.sent) == 1
@@ -597,7 +597,7 @@ def test_copied_tool_calls_run_only_in_the_terminal_they_are_for(tmp_path, clipb
     capsys.readouterr()
     cli._handle_inbound_text(_tagged("old-9999", "x.txt"), session, source="clipboard")
     assert session.runner.total_calls == 2
-    assert "other web-ai-cli terminals are running (D:/other), so it did not run here. Press [p]" in _flat(capsys.readouterr().out)
+    assert "other chatcode terminals are running (D:/other), so it did not run here. Press [p]" in _flat(capsys.readouterr().out)
 
     cli._handle_inbound_text(_tagged(OTHER.tag), session, source="clipboard")
     assert session.runner.total_calls == 2

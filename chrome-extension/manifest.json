@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Web AI CLI Bridge",
-  "short_name": "Web AI CLI",
-  "version": "0.5.0",
-  "description": "Connect Web AI CLI to a chosen web chat, Gemini, and browser inspection tools over localhost.",
+  "name": "chatcode bridge",
+  "short_name": "chatcode",
+  "version": "0.6.0",
+  "description": "Connect chatcode to a chosen web chat, Gemini, and browser inspection tools over localhost.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArVjLQyOeayVZSs7FCEwDHrfPSb44va0QU7rcRjLewsv2/bW+2dDvjLg7Q9OeVYG/txHc0mbuWBjI+rDriw/2YLt+1HrCo9qNv4TycHOfLXw/amIXMR54X0dcqq3FzjQ0fyRFQMzRN5mOxlcQL/wfeQ8l+pdBBxGvJ+XFeaFxejIFmMPksT4DwL+X9pG+FRx9a//0AfmsV6HHJoKrO3eAbhxz1zMrkaiCL/PmM4yesZ159i74J28Llly8hhSwkXpvdeDpvRI+rC2tvZ75IW2BjkUkA+5l9PfOQ3iZ8cWLkej8ASBoCu5APOWFbiV/OTs1FhXSbk1ku+36Ti1esGNtqwIDAQAB",
   "minimum_chrome_version": "120",
   "permissions": ["scripting", "tabs", "storage", "alarms"],
@@ -17,7 +17,7 @@
     { "matches": ["https://gemini.google.com/*"], "js": ["src/neon.js"], "run_at": "document_idle" }
   ],
   "action": {
-    "default_title": "Web AI CLI Bridge",
+    "default_title": "chatcode bridge",
     "default_popup": "src/popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -34,7 +34,7 @@
   "commands": {
     "pick-element": {
       "suggested_key": { "default": "Alt+Shift+P" },
-      "description": "Pick an element on the page and send it to web-ai-cli"
+      "description": "Pick an element on the page and send it to chatcode"
     }
   }
 }

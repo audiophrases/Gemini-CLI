@@ -1,4 +1,4 @@
-"""Localhost WebSocket bridge between gemini-cli and the companion Chrome extension.
+"""Localhost WebSocket bridge between chatcode and the companion Chrome extension.
 
 The CLI listens on ``ws://127.0.0.1:<port>``; the extension's service worker connects to it.
 Only the pinned extension origin may connect (browsers always send ``Origin`` on WebSocket
@@ -116,14 +116,14 @@ def _bind_listener(host: str, port: int) -> socket.socket:
 
 
 class BrowserBridge:
-    """Background WebSocket server that lets gemini-cli query the Chrome extension and receive its events."""
+    """Background WebSocket server that lets chatcode query the Chrome extension and receive its events."""
 
     def __init__(
         self,
         port: int = DEFAULT_BRIDGE_PORT,
         host: str = "127.0.0.1",
         allowed_origins: set[str] | frozenset[str] | None = None,
-        server_name: str = "web-ai-cli",
+        server_name: str = "chatcode",
         chat_provider: str = "gemini",
         *,
         port_count: int = 1,
@@ -205,7 +205,7 @@ class BrowserBridge:
         )
         self._thread = threading.Thread(
             target=self._server.serve_forever,
-            name="gemini-cli-browser-bridge",
+            name="chatcode-browser-bridge",
             daemon=True,
         )
         self._thread.start()
@@ -219,7 +219,7 @@ class BrowserBridge:
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
-        self._fail_all_pending("gemini-cli's browser bridge stopped.")
+        self._fail_all_pending("chatcode's browser bridge stopped.")
 
     # ------------------------------------------------------------------ public API
 
@@ -249,8 +249,8 @@ class BrowserBridge:
             conn = self._conn if self._client_info is not None else None
             if conn is None:
                 raise BridgeNotConnected(
-                    f"The Chrome extension is not connected to gemini-cli's browser bridge ({self.url}). "
-                    "Ask the user to make sure the Web AI CLI Bridge extension is installed and enabled "
+                    f"The Chrome extension is not connected to chatcode's browser bridge ({self.url}). "
+                    "Ask the user to make sure the chatcode bridge extension is installed and enabled "
                     "(load it unpacked from the repo's chrome-extension/ folder) and to click its toolbar icon "
                     "to reconnect."
                 )
@@ -306,7 +306,7 @@ class BrowserBridge:
         if busy:
             if report_busy:
                 self._events.put(BridgeEvent("busy_rejected", {}))
-            conn.close(CLOSE_BUSY, "gemini-cli is already connected to another browser profile")
+            conn.close(CLOSE_BUSY, "chatcode is already connected to another browser profile")
             return
 
         try:
@@ -362,7 +362,7 @@ class BrowserBridge:
             }
             if info["protocol"] != BRIDGE_PROTOCOL:
                 self._events.put(BridgeEvent("protocol_mismatch", info))
-                conn.close(CLOSE_PROTOCOL_MISMATCH, f"gemini-cli expects {BRIDGE_PROTOCOL}")
+                conn.close(CLOSE_PROTOCOL_MISMATCH, f"chatcode expects {BRIDGE_PROTOCOL}")
                 return
             with self._lock:
                 self._client_info = info
