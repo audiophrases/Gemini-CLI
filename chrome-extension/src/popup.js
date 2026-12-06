@@ -18,12 +18,58 @@ function showError(err) {
   box.hidden = !err;
 }
 
+function connectedCount() {
+  return (status?.terminals || []).filter((terminal) => terminal.state === 'connected').length;
+}
+
+function folderName(folder) {
+  return folder.split(/[\\/]/).filter(Boolean).at(-1) || folder;
+}
+
+function terminalItem(terminal) {
+  const item = document.createElement('li');
+  item.dataset.state = terminal.problem ? 'problem' : terminal.state;
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const body = document.createElement('div');
+  body.className = 'terminal';
+  const name = document.createElement('p');
+  name.className = 'terminal-name';
+  if (terminal.folder) {
+    const port = document.createElement('span');
+    port.className = 'terminal-port';
+    port.textContent = `port ${terminal.port}`;
+    name.append(folderName(terminal.folder), ' ', port);
+  } else {
+    name.textContent = `Port ${terminal.port}`;
+  }
+  const meta = document.createElement('p');
+  meta.className = 'terminal-meta';
+  if (terminal.state === 'connected') {
+    meta.textContent = [terminal.folder, terminal.chat && `Chat: ${terminal.chat}`].filter(Boolean).join(' · ') || terminal.detail;
+    if (terminal.session) item.title = `Session tag: ${terminal.session}`;
+  } else {
+    meta.textContent = terminal.detail;
+  }
+  body.append(name, meta);
+  item.append(dot, body);
+  return item;
+}
+
 function renderStatus(next) {
   status = next;
+  const count = connectedCount();
   $('status').dataset.state = next.state;
-  $('status-title').textContent = next.picking ? 'Picking an element…' : TITLES[next.state] || next.state;
+  $('status-title').textContent = next.picking
+    ? 'Picking an element…'
+    : count > 1 ? `Connected to ${count} terminals` : TITLES[next.state] || next.state;
   $('status-detail').textContent = next.detail;
   $('version').textContent = `v${next.version}`;
+  const terminals = next.terminals || [];
+  $('terminals').replaceChildren(...terminals.map(terminalItem));
+  $('terminals').hidden = !terminals.length;
+  if (next.last_port) $('port-last').textContent = `to ${next.last_port}`;
   renderPicked();
 }
 
@@ -43,7 +89,7 @@ function renderPicked() {
   $('picked-text').hidden = !element.text;
   const connected = status?.state === 'connected';
   $('send-picked').disabled = !connected;
-  $('send-picked').textContent = sent ? 'Send again' : 'Send to web-ai-cli';
+  $('send-picked').textContent = sent ? 'Send again' : connectedCount() > 1 ? 'Send to the terminals' : 'Send to web-ai-cli';
   $('picked-sent').textContent = sent ? 'Sent ✓' : connected ? '' : 'Not sent: web-ai-cli is offline';
 }
 

@@ -15,11 +15,12 @@ from PIL import Image
 from websockets.sync.client import connect
 
 from win_gemini_cli import cli, clipboard
-from win_gemini_cli.autopilot import ChatAutopilot, GeminiAutopilot, reply_to_relay_text
+from win_gemini_cli.autopilot import ChatAutopilot, GeminiAutopilot, reply_to_relay_text, same_chat
 from win_gemini_cli.bridge import BRIDGE_PROTOCOL, BridgeError, BrowserBridge
 from win_gemini_cli.models import ApprovalMode, ExecutionContext
 from win_gemini_cli.protocol import parse_relay_message
 from win_gemini_cli.runner import RelayRunner
+from win_gemini_cli.sessions import SessionInfo
 
 CALL_JSON = '{\n  "protocol": "win-gemini-relay/v1",\n  "thought": "Read it",\n  "tool_calls": [{"id": "c1", "tool": "fs_read", "args": {"path": "hello.txt"}}]\n}'
 GEMINI_TAB = {"id": 41, "window_id": 1, "title": "Neon chat - Gemini", "url": "https://gemini.google.com/app/abc123"}
@@ -45,6 +46,7 @@ class FakeNeonBridge:
     """Stands in for a connected extension 0.2+ (feature "neon")."""
 
     url = "ws://127.0.0.1:17337"
+    port = 17337
 
     def __init__(self, fail: str | None = None, features: tuple[str, ...] = ("neon",)) -> None:
         self.fail = fail
@@ -538,10 +540,110 @@ def test_manual_mode_main_keeps_the_clipboard_relay(tmp_path: Path, clipboard_sp
     monkeypatch.setenv("WIN_GEMINI_DATA_DIR", str(tmp_path / "appdata"))
     (tmp_path / "hello.txt").write_text("win-gemini-ok", encoding="utf-8")
     inputs = iter(["g", "q"])
-    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    registered: list[dict] = []
+
+    def answer(_prompt: str = "") -> str:
+        # While the relay runs, it is registered for other terminals to see.
+        registered.extend(json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "appdata" / "sessions").glob("*.json"))
+        return next(inputs)
+
+    monkeypatch.setattr("builtins.input", answer)
     # Bridge on (port 0 = any free port), but --manual: the autopilot stays off and [g] still works.
     rc = cli.main(["--cwd", str(tmp_path), "--manual", "--no-clipboard-init", "--bridge-port", "0"])
     assert rc == 0
+    assert registered and registered[0]["folder"] == tmp_path.as_posix() and registered[0]["bridge_port"] > 0
+    assert list((tmp_path / "appdata" / "sessions").glob("*.json")) == []  # gone once it exits
+
+
+# ---------------------------------------------------------------------------- several terminals
+
+
+class FakeRegistry:
+    def __init__(self, *others: SessionInfo) -> None:
+        self.running = list(others)
+
+    def others(self) -> list[SessionInfo]:
+        return list(self.running)
+
+
+OTHER = SessionInfo(tag="other-1a2b", folder="D:/other", pid=1, bridge_port=17337)
+OTHER_TAB = {**GEMINI_TAB, "id": 77, "title": "Other chat - Gemini", "url": "https://gemini.google.com/app/zzz"}
+
+
+def _tagged(tag: str, path: str = "hello.txt") -> str:
+    return json.dumps({"protocol": "win-gemini-relay/v1", "session": tag,
+                       "tool_calls": [{"id": "c1", "tool": "fs_read", "args": {"path": path}}]})
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_same_chat_follows_a_new_chat_to_its_own_path():
+    assert same_chat("/app", "/app/abc") and same_chat("/u/1/app/", "/u/1/app/abc") and same_chat(None, "/app/x")
+    assert same_chat("/app/abc", "/app/abc")
+    assert not same_chat("/app/abc", "/app/def") and not same_chat("/u/1/app", "/app/abc")
+
+
+def test_copied_tool_calls_run_only_in_the_terminal_they_are_for(tmp_path, clipboard_spy, capsys):
+    session = _session(tmp_path, None, enabled=False)
+    session.runner.ctx.session_tag = "mine-0000"
+    # Alone, untagged calls and calls with a tag no running terminal has (an old chat) run as before.
+    cli._handle_inbound_text(CALL_JSON, session, source="clipboard")
+    cli._handle_inbound_text(_tagged("old-9999"), session, source="clipboard")
+    assert session.runner.total_calls == 2
+
+    session.registry = FakeRegistry(OTHER)
+    capsys.readouterr()
+    cli._handle_inbound_text(_tagged("old-9999", "x.txt"), session, source="clipboard")
+    assert session.runner.total_calls == 2
+    assert "other web-ai-cli terminals are running (D:/other), so it did not run here. Press [p]" in _flat(capsys.readouterr().out)
+
+    cli._handle_inbound_text(_tagged(OTHER.tag), session, source="clipboard")
+    assert session.runner.total_calls == 2
+    assert "its session tag other-1a2b belongs to the terminal in D:/other" in _flat(capsys.readouterr().out)
+
+    cli._handle_inbound_text(_tagged("mine-0000"), session, source="clipboard")
+    assert session.runner.total_calls == 3
+    # [p] and [m] run whatever the tag says.
+    cli._handle_inbound_text(_tagged(OTHER.tag), session, source="manual")
+    assert session.runner.total_calls == 4
+
+
+def test_replies_from_the_extension_reach_only_the_terminal_whose_chat_they_are_from(tmp_path, clipboard_spy, capsys):
+    bridge = FakeNeonBridge()
+    session = _session(tmp_path, bridge)
+    session.runner.ctx.session_tag = "mine-0000"
+    session.registry = FakeRegistry(OTHER)
+    ap = session.autopilot
+    ap.send("bootstrap", new_chat=True)  # this terminal's chat: tab 41, a new chat at /app
+    bridge.sent.clear()
+    capsys.readouterr()
+
+    # Another terminal's chat: its calls, its plain answers, and calls tagged for it are left alone, quietly.
+    for data in (
+        _reply("", CALL_JSON, tab=OTHER_TAB, chat_path="/app/zzz"),
+        _reply("Just an answer.", tab=OTHER_TAB, chat_path="/app/zzz"),
+        _reply("", _tagged(OTHER.tag)),
+    ):
+        cli._handle_chat_reply(session, data)
+    assert session.runner.total_calls == 0 and not bridge.sent and ap.tab_id == 41
+    assert "Just an answer" not in capsys.readouterr().out
+
+    # Its own chat (now at /app/abc123): untagged calls run and the results go back there.
+    cli._handle_chat_reply(session, _reply("", CALL_JSON))
+    assert session.runner.total_calls == 1 and bridge.sent[-1]["tab_id"] == 41
+    # Calls tagged for it run from any chat, and the relay follows them there.
+    cli._handle_chat_reply(session, _reply("", _tagged("mine-0000", "y.txt"), tab=OTHER_TAB, chat_path="/app/zzz"))
+    assert session.runner.total_calls == 2 and ap.tab_id == 77 and bridge.sent[-1]["tab_id"] == 77
+
+    # Clicking Copy on those replies as well runs nothing twice, and nothing from the other terminal's chat.
+    capsys.readouterr()
+    cli._handle_inbound_text(f"```json\n{CALL_JSON}\n```", session, source="clipboard")
+    assert "Skipped a second copy" in _flat(capsys.readouterr().out)
+    cli._handle_inbound_text(f"```json\n{_tagged(OTHER.tag)}\n```", session, source="clipboard")
+    assert "it comes from another terminal's chat" in _flat(capsys.readouterr().out)
+    assert session.runner.total_calls == 2
 
 
 # ---------------------------------------------------------------------------- bridge wire format

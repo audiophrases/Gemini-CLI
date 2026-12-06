@@ -12,6 +12,7 @@ from typing import Any
 from win_gemini_cli import cli, clipboard
 from win_gemini_cli.autopilot import IMAGE_FEATURE, NEON_FEATURE, GeminiAutopilot
 from win_gemini_cli.bridge import (
+    BRIDGE_PORT_COUNT,
     BRIDGE_PROTOCOL,
     CLOSE_BUSY,
     CLOSE_PROTOCOL_MISMATCH,
@@ -272,6 +273,7 @@ def test_js_constants_match_python():
     shared = (EXT_DIR / "src" / "shared.js").read_text(encoding="utf-8")
     assert f"BRIDGE_PROTOCOL = '{BRIDGE_PROTOCOL}'" in shared
     assert f"DEFAULT_PORT = {DEFAULT_BRIDGE_PORT}" in shared
+    assert f"PORT_COUNT = {BRIDGE_PORT_COUNT}" in shared
     assert f"CLOSE_BUSY = {CLOSE_BUSY}" in shared
     assert f"PROBE_PATH = '{PROBE_PATH}'" in shared
     assert f"EXTENSION_HEADER = '{EXTENSION_HEADER}'" in shared

@@ -17,6 +17,18 @@ web-ai-cli --chat-url "http://localhost:3000/chat"
 
 If a site uses custom controls, pass CSS selectors matching its editor, submit button and individual assistant messages, for example `--composer-selector "#prompt" --send-selector "#send" --reply-selector ".assistant-message"`. Use `--busy-selector` for a visible indicator while the reply is streaming. The adapter returns the reply once the text has settled for three seconds and the indicator is clear. For chats that assign a new URL after the first submission, `--user-selector` identifies the posted prompt. When controls or replies cannot be detected, copy the reply manually and continue through the clipboard.
 
+## Several terminals
+
+You can run `web-ai-cli` in several folders at once, each in its own terminal with its own chat.
+
+- **One Chrome extension for all of them.** Each terminal listens on the first free port from 17337 to 17346, and the extension connects to every terminal it finds there. Its popup lists the terminals by folder. Each terminal types into its own chat tab and never into another terminal's.
+- **Each terminal runs only its own tool calls.** Every terminal gets a session tag from its folder name, for example `my-repo-3f9a`. The startup prompt asks the chat to put it in every tool-call block. All terminals watch the same clipboard and receive every reply the extension reads, so each one runs only the calls tagged for it. An untagged reply runs only in the terminal whose chat tab it came from. With other terminals running, an untagged reply that you copy runs nowhere. Press **P** in the terminal that should run it.
+- **The banner and S list the other terminals,** with their tags and ports.
+
+A terminal keeps its tag after **C** and after a restart in the same folder, so a chat that already uses the tag keeps working. A second terminal in the same folder gets a numbered tag, such as `my-repo-3f9a-2`.
+
+`--bridge-port N` gives a terminal a fixed port. For a port outside 17337–17346, set N as the first port in the extension popup under **Connection**. To split terminals between Chrome profiles, give each profile its own first port, and start each terminal with `--bridge-port` set to a port in that profile's range.
+
 ## Web UI
 
 Run `install.bat` once. Every `web-ai-cli` session starts a local web UI and opens it in your browser after the startup prompt is sent. Its server listens only on this machine (127.0.0.1) and stops when the terminal session ends. Press **W** to open the page again. Use `--no-open` to print its address instead, `--ui-port` to choose the port, or `--no-ui` to leave it off.

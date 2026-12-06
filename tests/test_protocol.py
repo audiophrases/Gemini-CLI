@@ -133,3 +133,34 @@ def test_outbound_messages_are_never_retriggered(tmp_path: Path):
 
     err_block = format_parse_error("bad json")
     assert parse_relay_message(err_block).kind == "ignored"
+
+
+def test_the_session_tag_travels_in_the_prompt_results_and_tool_calls(tmp_path: Path):
+    ctx = _ctx(tmp_path)
+    ctx.session_tag = "repo-3f9a"
+    prompt = build_bootstrap_prompt(get_all_tools(), ctx)
+    assert 'Keep `"session": "repo-3f9a"` in every block.' in prompt
+    for message in (prompt, format_parse_error("missing comma", "repo-3f9a")):
+        example = message.split("```json\n", 1)[1].split("\n```", 1)[0]
+        parsed = parse_relay_message(example)
+        assert parsed.kind == "tool_calls" and parsed.session == "repo-3f9a"
+
+    outcome = ToolCallOutcome(call=ToolCall(id="c1", tool="fs_list"), status="ok", duration_ms=1, output="x")
+    assert "| session: repo-3f9a |" in format_tool_results([outcome], ctx)
+
+    # Without a tag (--print-prompt from an old build, or a test), nothing mentions sessions.
+    ctx.session_tag = None
+    assert '"session"' not in build_bootstrap_prompt(get_all_tools(), ctx)
+    assert "| session:" not in format_tool_results([outcome], ctx)
+
+
+def test_parser_reads_the_session_tag_of_each_reply_kind():
+    calls = '{"protocol": "win-gemini-relay/v1", "session": " repo-3f9a ", "tool_calls": [{"tool": "fs_list"}]}'
+    assert parse_relay_message(calls).session == "repo-3f9a"
+    answer = '{"protocol": "win-gemini-relay/v1", "session": "repo-3f9a", "final_answer": "Done."}'
+    assert parse_relay_message(answer).session == "repo-3f9a"
+    bad = '{"protocol": "win-gemini-relay/v1", "session": "repo-3f9a", "tool_calls": "fs_list"}'
+    assert parse_relay_message(bad).kind == "parse_error" and parse_relay_message(bad).session == "repo-3f9a"
+    for odd in ('""', "42", "null", '["repo-3f9a"]'):
+        untagged = f'{{"session": {odd}, "tool_calls": [{{"tool": "fs_list"}}]}}'
+        assert parse_relay_message(untagged).session is None

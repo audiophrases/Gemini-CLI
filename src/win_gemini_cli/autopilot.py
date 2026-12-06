@@ -21,6 +21,17 @@ DEFAULT_MAX_AUTO_TURNS = 30
 SEND_TIMEOUT_SEC = 120.0
 DUPLICATE_WINDOW_SEC = 120.0
 _PARSER_FENCE_LANGS = {"json", "jsonc", "neon-tool", "tool"}
+_NEW_CHAT_PATH = re.compile(r"^(/u/\d+)?/app/?$")  # a blank Gemini chat, as in the extension's isNewChatPath
+
+
+def same_chat(expected: str | None, actual: str) -> bool:
+    """Whether a Gemini page at ``actual`` shows the conversation last seen at ``expected``.
+
+    A new chat (/app) gets its own path (/app/<id>) once its first message is sent.
+    """
+    if not expected or expected == actual:
+        return True
+    return bool(_NEW_CHAT_PATH.match(expected)) and actual.startswith(expected.rstrip("/") + "/")
 
 
 @dataclass(slots=True)
@@ -78,6 +89,7 @@ class ChatAutopilot:
         self.chat_path: str | None = None
         self.started_at = time.time()
         self._recent_batches: dict[str, tuple[str, float]] = {}
+        self._other_chats: dict[str, float] = {}  # tool calls the extension reported from another terminal's chat
 
     @property
     def available(self) -> bool:
@@ -100,6 +112,15 @@ class ChatAutopilot:
             return (isinstance(tab, dict) and data.get("provider") == "web" and self.pending_delivery is not None
                     and data.get("delivery_id") == self.pending_delivery and tab.get("id") == self.tab_id)
         return self.provider == "gemini" and data.get("provider", "gemini") == "gemini"
+
+    def owns_chat(self, data: dict[str, Any]) -> bool:
+        """Whether a reply came from this terminal's relay chat: the tab and conversation it last used."""
+        if self.provider == "web":
+            return self.accepts_reply(data)  # it answered this terminal's own delivery
+        tab = data.get("tab") if isinstance(data.get("tab"), dict) else {}
+        if self.tab_id is None or tab.get("id") != self.tab_id:
+            return False
+        return same_chat(self.chat_path, str(data.get("chat_path") or ""))
 
     def send(
         self,
@@ -196,16 +217,37 @@ class ChatAutopilot:
         """
         if not raw_json:
             return False
-        key = hashlib.sha1(re.sub(r"\s+", "", raw_json).encode("utf-8")).hexdigest()
-        now = time.monotonic()
-        self._recent_batches = {
-            k: v for k, v in self._recent_batches.items() if now - v[1] < DUPLICATE_WINDOW_SEC
-        }
+        key = _batch_key(raw_json)
+        now = self._expire()
         previous = self._recent_batches.get(key)
         if previous is not None and previous[0] != source:
             return True
         self._recent_batches[key] = (source, now)
         return False
+
+    def recently_handled(self, raw_json: str | None) -> bool:
+        """True if this tool-call JSON was handled here moments ago, from either source."""
+        self._expire()
+        return bool(raw_json) and _batch_key(raw_json) in self._recent_batches
+
+    def note_other_chat(self, raw_json: str | None) -> None:
+        """Remember tool calls the extension reported from another terminal's chat, for when they are copied."""
+        if raw_json:
+            self._other_chats[_batch_key(raw_json)] = self._expire()
+
+    def from_other_chat(self, raw_json: str | None) -> bool:
+        self._expire()
+        return bool(raw_json) and _batch_key(raw_json) in self._other_chats
+
+    def _expire(self) -> float:
+        now = time.monotonic()
+        self._recent_batches = {k: v for k, v in self._recent_batches.items() if now - v[1] < DUPLICATE_WINDOW_SEC}
+        self._other_chats = {k: t for k, t in self._other_chats.items() if now - t < DUPLICATE_WINDOW_SEC}
+        return now
+
+
+def _batch_key(raw_json: str) -> str:
+    return hashlib.sha1(re.sub(r"\s+", "", raw_json).encode("utf-8")).hexdigest()
 
 
 class GeminiAutopilot(ChatAutopilot):

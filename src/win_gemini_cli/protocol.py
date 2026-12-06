@@ -23,11 +23,16 @@ TOOL_RESULT_HEADER = f"[WINDOWS TOOL RESULT | {PROTOCOL_VERSION}]"
 PARSE_ERROR_HEADER = f"[RELAY PARSE ERROR | {PROTOCOL_VERSION}]"
 BROWSER_ELEMENT_HEADER = f"[BROWSER ELEMENT | {PROTOCOL_VERSION}]"
 
-_TOOL_CALL_EXAMPLE = (
-    "```json\n"
-    + json.dumps({"protocol": PROTOCOL_VERSION, "tool_calls": [{"tool": "fs_list", "args": {"path": "."}}]})
-    + "\n```"
-)
+
+
+def _tool_call_example(session: str | None = None) -> str:
+    """A complete tool-call block, carrying this terminal's session tag when it has one."""
+    payload: dict[str, Any] = {"protocol": PROTOCOL_VERSION}
+    if session:
+        payload["session"] = session
+    payload["tool_calls"] = [{"tool": "fs_list", "args": {"path": "."}}]
+    return "```json\n" + json.dumps(payload) + "\n```"
+
 
 MAX_SINGLE_TOOL_CHARS = 12_000
 MAX_TOTAL_RESULT_CHARS = 28_000
@@ -267,11 +272,13 @@ def parse_relay_message(text: str) -> ParsedRelayMessage:
         thought = obj.get("thought") or obj.get("note")
         if thought is not None and not isinstance(thought, str):
             thought = str(thought)
+        session = obj.get("session")
+        session = session.strip() if isinstance(session, str) and session.strip() else None
 
         if has_tool_calls and obj["tool_calls"] is not None:
             calls, norm_err = _normalize_tool_calls(obj["tool_calls"])
             if norm_err:
-                return ParsedRelayMessage(kind="parse_error", error=norm_err, raw_json=cand)
+                return ParsedRelayMessage(kind="parse_error", error=norm_err, raw_json=cand, session=session)
             if calls:
                 return ParsedRelayMessage(
                     kind="tool_calls",
@@ -279,6 +286,7 @@ def parse_relay_message(text: str) -> ParsedRelayMessage:
                     tool_calls=calls,
                     warnings=warnings,
                     raw_json=cand,
+                    session=session,
                 )
 
         if has_final and obj["final_answer"] is not None:
@@ -288,6 +296,7 @@ def parse_relay_message(text: str) -> ParsedRelayMessage:
                 final_answer=str(obj["final_answer"]),
                 warnings=warnings,
                 raw_json=cand,
+                session=session,
             )
 
         if has_protocol:
@@ -295,6 +304,7 @@ def parse_relay_message(text: str) -> ParsedRelayMessage:
                 kind="parse_error",
                 error="Relay JSON had 'protocol' but neither non-empty 'tool_calls' nor 'final_answer'.",
                 raw_json=cand,
+                session=session,
             )
 
     if last_error:
@@ -319,11 +329,15 @@ def build_bootstrap_prompt(
     """Build the relay instructions, tool catalog, and optional first task."""
     task = (task or "").strip()
     task_section = f"## Task\n{task}" if task else "Ask the user what they would like to do."
+    session_line = (
+        f'\nKeep `"session": "{ctx.session_tag}"` in every block. It tells this terminal that the calls are for it.'
+        if ctx.session_tag else ""
+    )
     return f"""{BOOTSTRAP_HEADER}
 Windows working directory: `{ctx.cwd.as_posix()}` | Shell: `{ctx.default_shell}`
 
 To use a Windows tool, send one fenced JSON block like this and wait for the result.
-{_TOOL_CALL_EXAMPLE}
+{_tool_call_example(ctx.session_tag)}{session_line}
 Use forward slashes in paths. Batch up to 6 independent [read] calls. Wait for results before dependent steps.
 Request destructive actions only when the user explicitly asks. The terminal handles approvals.
 Base claims about local state on tool results. Describe images only after viewing them. If a preview is missing, ask the user to paste it.
@@ -344,9 +358,10 @@ def format_tool_results(
     now_str = datetime.now().strftime("%H:%M:%S")
     cwd_posix = ctx.cwd.as_posix()
 
+    session = f" | session: {ctx.session_tag}" if ctx.session_tag else ""
     sections: list[str] = [
         TOOL_RESULT_HEADER,
-        f"cwd: `{cwd_posix}` | time: {now_str} | calls: {len(outcomes)}",
+        f"cwd: `{cwd_posix}`{session} | time: {now_str} | calls: {len(outcomes)}",
     ]
 
     if user_note and user_note.strip():
@@ -377,11 +392,11 @@ def format_tool_results(
     return _truncate(joined, MAX_TOTAL_RESULT_CHARS)
 
 
-def format_parse_error(error: str) -> str:
+def format_parse_error(error: str, session: str | None = None) -> str:
     """Format a compact self-correction message when Neon emits malformed relay JSON."""
     return (
         f"{PARSE_ERROR_HEADER}\n"
         f"{error}\n"
         "Resend the intended calls in one fenced JSON block like this. Use forward slashes in paths.\n"
-        f"{_TOOL_CALL_EXAMPLE}"
+        f"{_tool_call_example(session)}"
     )

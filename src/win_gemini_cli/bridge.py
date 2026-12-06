@@ -8,10 +8,16 @@ Before opening the WebSocket the extension sends a plain ``GET /probe``, answere
 Chrome logs every refused WebSocket as an extension error, while a refused fetch is silent. Chrome sends
 no Origin on extension fetches, so the probe accepts the origin from the ``X-Win-Gemini-Extension`` header.
 
+Several terminals can run at once: each takes the first free port of DEFAULT_BRIDGE_PORT and the
+BRIDGE_PORT_COUNT - 1 ports after it, and the extension connects to every one of them. The welcome names
+the terminal's folder and session tag, so the extension can show which terminal is which.
+
 Wire format: one JSON object per text frame.
 
 Server -> extension
-  {"type": "welcome", "protocol": BRIDGE_PROTOCOL, "server": "...", "version": "..."}
+  {"type": "welcome", "protocol": BRIDGE_PROTOCOL, "server": "...", "version": "...", "chat_provider": "...",
+   "folder": "D:/repo", "session": "repo-3f9a"}
+  {"type": "info", "folder": "...", "session": "..."}  (the terminal changed folder)
   {"type": "request", "id": "r1", "method": "dom.query", "params": {...}}
   {"type": "pong", "t": ...}
 Extension -> server
@@ -48,6 +54,7 @@ from . import __version__
 
 BRIDGE_PROTOCOL = "win-gemini-bridge/v1"
 DEFAULT_BRIDGE_PORT = 17337
+BRIDGE_PORT_COUNT = 10  # terminals take the first free port of 17337-17346; the extension tries them all
 # Pinned by the public "key" in chrome-extension/manifest.json (see tests/test_browser_tools.py).
 DEFAULT_EXTENSION_ID = "jfhjphlnkfcilhmaibgmbecopnpndnij"
 PROBE_PATH = "/probe"
@@ -118,9 +125,16 @@ class BrowserBridge:
         allowed_origins: set[str] | frozenset[str] | None = None,
         server_name: str = "web-ai-cli",
         chat_provider: str = "gemini",
+        *,
+        port_count: int = 1,
+        folder: str = "",
+        session: str = "",
     ) -> None:
         self.host = host
         self.port = port
+        self.port_count = max(1, port_count)  # try port, port + 1, ... until one is free
+        self.folder = folder
+        self.session = session
         self.allowed_origins = frozenset(allowed_origins or {extension_origin(DEFAULT_EXTENSION_ID)})
         self.server_name = server_name
         self.chat_provider = chat_provider
@@ -165,10 +179,21 @@ class BrowserBridge:
             return info is not None and feature in info.get("features", ())
 
     def start(self) -> None:
-        """Bind and start serving in a daemon thread. Raises OSError if the port is unavailable."""
+        """Bind and start serving in a daemon thread.
+
+        Takes the first free port of ``port`` and the ``port_count - 1`` ports after it. Raises OSError if
+        none is free.
+        """
         if self._server is not None:
             return
-        sock = _bind_listener(self.host, self.port)
+        ports = range(self.port, min(self.port + self.port_count, 65536)) if self.port else [0]
+        for port in ports:
+            try:
+                sock = _bind_listener(self.host, port)
+                break
+            except OSError:
+                if port == ports[-1]:
+                    raise
         self.port = sock.getsockname()[1]
         self._server = serve(
             self._handle_connection,
@@ -197,6 +222,17 @@ class BrowserBridge:
         self._fail_all_pending("gemini-cli's browser bridge stopped.")
 
     # ------------------------------------------------------------------ public API
+
+    def set_folder(self, folder: str) -> None:
+        """Tell the extension that this terminal now works in ``folder`` (it lists terminals by folder)."""
+        with self._lock:
+            self.folder = folder
+            conn = self._conn if self._client_info is not None else None
+        if conn is not None:
+            try:
+                self._send(conn, {"type": "info", "folder": folder, "session": self.session})
+            except ConnectionClosed:
+                pass
 
     def poll_events(self) -> list[BridgeEvent]:
         """Drain events queued by the server thread (non-blocking)."""
@@ -282,6 +318,8 @@ class BrowserBridge:
                     "server": self.server_name,
                     "chat_provider": self.chat_provider,
                     "version": __version__,
+                    "folder": self.folder,
+                    "session": self.session,
                 },
             )
             for raw in conn:

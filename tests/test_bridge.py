@@ -234,3 +234,33 @@ def test_port_in_use_raises_oserror(bridge: BrowserBridge):
     with pytest.raises(OSError):
         other.start()
     assert not other.is_running
+
+
+def test_a_second_terminal_takes_the_next_free_port_of_the_range(bridge: BrowserBridge):
+    second = BrowserBridge(port=bridge.port, allowed_origins={ORIGIN}, port_count=4)
+    second.start()
+    try:
+        assert bridge.port < second.port < bridge.port + 4
+        # Every port of a range that is already taken: the error is raised as before.
+        third = BrowserBridge(port=bridge.port, allowed_origins={ORIGIN}, port_count=second.port - bridge.port + 1)
+        with pytest.raises(OSError):
+            third.start()
+        assert not third.is_running
+    finally:
+        second.stop()
+
+
+def test_welcome_names_the_terminal_and_folder_changes_are_sent():
+    bridge = BrowserBridge(port=0, allowed_origins={ORIGIN}, folder="D:/repo", session="repo-3f9a")
+    bridge.start()
+    try:
+        bridge.set_folder("D:/before-connecting")  # no extension yet: only remembered
+        with connect(bridge.url, origin=ORIGIN, open_timeout=3) as ws:
+            welcome = json.loads(ws.recv(timeout=3))
+            assert welcome["folder"] == "D:/before-connecting" and welcome["session"] == "repo-3f9a"
+            ws.send(json.dumps({"type": "hello", "protocol": BRIDGE_PROTOCOL}))
+            _wait_for_event(bridge, "connected")
+            bridge.set_folder("D:/other")
+            assert json.loads(ws.recv(timeout=3)) == {"type": "info", "folder": "D:/other", "session": "repo-3f9a"}
+    finally:
+        bridge.stop()

@@ -20,6 +20,7 @@
       <p class="status-detail" id="status-detail"></p>
     </div>
   </section>
+  <ul class="terminals" id="terminals" aria-label="Terminals" hidden></ul>
 
   <button type="button" class="primary" id="pick">
     <span>Pick an element</span>
@@ -42,12 +43,13 @@
   <details class="settings">
     <summary>Connection</summary>
     <form class="row" id="port-form">
-      <label for="port">web-ai-cli port</label>
+      <label for="port">First port</label>
       <input id="port" type="number" min="1" max="65535" required>
+      <span class="port-last" id="port-last"></span>
       <button type="submit">Save</button>
       <button type="button" id="reconnect">Reconnect</button>
     </form>
-    <p class="hint">Run <code>web-ai-cli</code> in a terminal. It listens on 127.0.0.1; match its <code>--bridge-port</code> if you changed it.</p>
+    <p class="hint" id="port-hint">Each <code>web-ai-cli</code> terminal listens on the first free port of the range, and this extension connects to all of them. Change the first port only if you start <code>web-ai-cli</code> with <code>--bridge-port</code>.</p>
   </details>
 
   <script type="module" src="popup.js"></script>

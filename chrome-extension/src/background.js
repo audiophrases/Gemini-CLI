@@ -1,6 +1,6 @@
-// Service worker: keeps a WebSocket open to gemini-cli on 127.0.0.1, answers its DOM requests,
-// runs the element picker (started from the popup, the keyboard shortcut, or browser_pick), and relays
-// messages to and from the Gemini chat (src/neon.js) so the user does not copy and paste them.
+// Service worker: keeps a WebSocket open to every web-ai-cli terminal on 127.0.0.1, answers their DOM
+// requests, runs the element picker (started from the popup, the keyboard shortcut, or browser_pick), and
+// relays messages to and from the Gemini chat (src/neon.js) so the user does not copy and paste them.
 import {
   BRIDGE_PROTOCOL,
   CLOSE_BUSY,
@@ -9,6 +9,7 @@ import {
   EXTENSION_HEADER,
   FEATURES,
   MSG,
+  PORT_COUNT,
   PROBE_PATH,
   errorMessage,
 } from './shared.js';
@@ -18,41 +19,89 @@ const INSPECTOR_FILE = 'src/inspector.js';
 const NEON_FILE = 'src/neon.js';
 const GEMINI_ORIGIN = 'https://gemini.google.com';
 const KEEPALIVE_MS = 20_000; // Chrome keeps a worker alive while WebSocket traffic flows at least every 30 s.
-const RECONNECT_ALARM = 'wg-reconnect'; // wakes a suspended worker to retry while gemini-cli is down
+const RECONNECT_ALARM = 'wg-reconnect'; // wakes a suspended worker to look for terminals again
 const MAX_RETRY_MS = 10_000;
 const MAX_PICK_TIMEOUT_MS = 5 * 60_000;
 const EXT_VERSION = chrome.runtime.getManifest().version;
 
-// ---------------------------------------------------------------------------- connection to gemini-cli
+// ---------------------------------------------------------------------------- connections to web-ai-cli
 
-const link = {
-  socket: null, // WebSocket while CONNECTING/OPEN; cleared on close
-  state: 'disconnected', // 'disconnected' | 'connecting' | 'connected'
-  detail: 'Not connected yet.',
-  server: null, // { name, version } from gemini-cli's welcome message
-  port: DEFAULT_PORT,
-  keepAlive: null,
-  retryTimer: null,
-  retryDelay: 1000,
-  opening: null, // in-flight openSocket() promise, so concurrent wake-ups open one socket
-};
+// Each terminal listens on the first free port of PORT_COUNT ports from the first port (stored in the
+// popup's settings), so the worker keeps one link per port and connects wherever a terminal listens.
+const links = new Map(); // port -> link
+let firstPort = DEFAULT_PORT;
+let linksReady = null; // promise that builds `links` from the stored first port
 
-async function getPort() {
-  const { port } = await chrome.storage.local.get({ port: DEFAULT_PORT });
-  return Number(port) || DEFAULT_PORT;
+function newLink(port) {
+  return {
+    port,
+    socket: null, // WebSocket while CONNECTING/OPEN; cleared on close
+    state: 'disconnected', // 'disconnected' | 'connecting' | 'connected'
+    detail: '',
+    problem: false, // a refusal worth showing, unlike "nothing listens on this port"
+    server: null, // { name, version, provider, folder, session } from the terminal's welcome message
+    keepAlive: null,
+    retryTimer: null,
+    retryDelay: 1000,
+    opening: null, // in-flight openSocket() promise, so concurrent wake-ups open one socket
+    chat: null, // { tabId, path, title }: the Gemini chat this terminal last typed into
+    pendingChat: null, // the --chat-url delivery waiting for its reply
+    held: [], // finished replies that arrived while this link was still opening
+  };
 }
 
-function connect() {
-  if (link.socket) return Promise.resolve();
-  link.opening ??= openSocket().finally(() => {
+async function buildLinks() {
+  const { port } = await chrome.storage.local.get({ port: DEFAULT_PORT });
+  const first = Number(port) || DEFAULT_PORT;
+  if (links.size && first === firstPort) return;
+  for (const link of links.values()) {
+    clearTimeout(link.retryTimer);
+    const socket = link.socket;
+    forgetSocket(link);
+    socket?.close(1000, 'port changed');
+  }
+  links.clear();
+  firstPort = first;
+  for (let port = first; port < Math.min(first + PORT_COUNT, 65536); port += 1) links.set(port, newLink(port));
+  refreshStatus();
+}
+
+function ensureLinks() {
+  linksReady ??= buildLinks();
+  return linksReady;
+}
+
+function isCurrent(link) {
+  return links.get(link.port) === link;
+}
+
+function connectedLinks() {
+  return [...links.values()].filter((link) => link.state === 'connected');
+}
+
+function connect(link) {
+  if (link.socket || !isCurrent(link)) return Promise.resolve();
+  link.opening ??= openSocket(link).finally(() => {
     link.opening = null;
   });
   return link.opening;
 }
 
-// Ask over plain HTTP whether gemini-cli is listening. Chrome records every refused WebSocket as an
+// `now` drops the back-off, for moments the user is likely to have just started a terminal.
+async function connectAll({ now = false } = {}) {
+  await ensureLinks();
+  await Promise.all(
+    [...links.values()].map((link) => {
+      if (now && !link.socket) link.retryDelay = 1000;
+      return connect(link);
+    }),
+  );
+}
+
+// Ask over plain HTTP whether web-ai-cli is listening. Chrome records every refused WebSocket as an
 // error on chrome://extensions, but a refused fetch is silent, so only open the socket once this passes.
-// Returns null when it is safe to connect, otherwise the reason to show.
+// Returns null when it is safe to connect, otherwise { text, problem }: problem marks a refusal to show,
+// unlike a port where nothing listens.
 async function probe(port) {
   const origin = `chrome-extension://${chrome.runtime.id}`;
   let response;
@@ -63,59 +112,63 @@ async function probe(port) {
       signal: AbortSignal.timeout(3000),
     });
   } catch {
-    return `gemini-cli is not running on port ${port}. Start it in a terminal; this reconnects automatically.`;
+    return { text: `web-ai-cli is not running on port ${port}.`, problem: false };
   }
   const body = (await response.text().catch(() => '')).trim();
   if (response.status === 403) {
-    return `gemini-cli on port ${port} refused this extension (${origin}). Start it with --bridge-allow-origin ${origin}.`;
+    return {
+      text: `web-ai-cli on port ${port} refused this extension (${origin}). Start it with --bridge-allow-origin ${origin}.`,
+      problem: true,
+    };
   }
   if (!response.ok || !body.startsWith('win-gemini-bridge/')) {
-    return `Port ${port} is used by another program (HTTP ${response.status}). Use a free port for both gemini-cli --bridge-port and this extension.`;
+    // Terminals skip a port another program holds, so only the first port is worth a warning.
+    return {
+      text: `Port ${port} is used by another program (HTTP ${response.status}). Choose another first port below, and start web-ai-cli with --bridge-port set to it.`,
+      problem: port === firstPort,
+    };
   }
   if (body !== BRIDGE_PROTOCOL) {
-    return `gemini-cli speaks ${body}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`;
+    return { text: `web-ai-cli on port ${port} speaks ${body}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`, problem: true };
   }
   return null;
 }
 
-async function openSocket() {
+async function openSocket(link) {
   clearTimeout(link.retryTimer);
-  const port = await getPort();
-  if (link.socket) return;
-  link.port = port;
-  const problem = await probe(port);
-  if (link.socket) return;
-  if (problem) {
-    setState('disconnected', problem);
-    scheduleRetry();
+  const refused = await probe(link.port);
+  if (link.socket || !isCurrent(link)) return;
+  if (refused) {
+    setLinkState(link, 'disconnected', refused.text, refused.problem);
+    scheduleRetry(link);
     return;
   }
   let socket;
   try {
-    socket = new WebSocket(`ws://127.0.0.1:${port}/`);
+    socket = new WebSocket(`ws://127.0.0.1:${link.port}/`);
   } catch (err) {
-    setState('disconnected', `Bad bridge address: ${errorMessage(err)}`);
+    setLinkState(link, 'disconnected', `Bad bridge address: ${errorMessage(err)}`, true);
     return;
   }
   link.socket = socket;
-  setState('connecting', `Connecting to gemini-cli on port ${port}…`);
+  setLinkState(link, 'connecting', `Connecting to web-ai-cli on port ${link.port}…`);
 
   socket.addEventListener('open', () => {
     if (link.socket !== socket) return;
-    send({
+    send(link, {
       type: 'hello',
       protocol: BRIDGE_PROTOCOL,
       extension_version: EXT_VERSION,
       user_agent: navigator.userAgent,
       features: FEATURES,
     });
-    link.keepAlive = setInterval(() => send({ type: 'ping', t: Date.now() }), KEEPALIVE_MS);
+    link.keepAlive = setInterval(() => send(link, { type: 'ping', t: Date.now() }), KEEPALIVE_MS);
   });
-  socket.addEventListener('message', (event) => onSocketMessage(socket, event.data));
-  socket.addEventListener('close', (event) => onSocketClose(socket, event));
+  socket.addEventListener('message', (event) => onSocketMessage(link, socket, event.data));
+  socket.addEventListener('close', (event) => onSocketClose(link, socket, event));
 }
 
-function onSocketMessage(socket, raw) {
+function onSocketMessage(link, socket, raw) {
   if (link.socket !== socket || typeof raw !== 'string') return;
   let msg;
   try {
@@ -125,55 +178,72 @@ function onSocketMessage(socket, raw) {
   }
   if (msg?.type === 'welcome') {
     if (msg.protocol !== BRIDGE_PROTOCOL) {
-      setState(
+      setLinkState(
+        link,
         'disconnected',
-        `gemini-cli speaks ${msg.protocol}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`,
+        `web-ai-cli on port ${link.port} speaks ${msg.protocol}, this extension speaks ${BRIDGE_PROTOCOL}. Update whichever is older.`,
+        true,
       );
       socket.close(CLOSE_PROTOCOL_MISMATCH, 'protocol mismatch');
       return;
     }
-    link.server = { name: msg.server, version: msg.version, provider: msg.chat_provider ?? 'gemini' };
+    link.server = {
+      name: msg.server,
+      version: msg.version,
+      provider: msg.chat_provider ?? 'gemini',
+      folder: String(msg.folder ?? ''),
+      session: String(msg.session ?? ''),
+    };
     link.retryDelay = 1000;
-    setState('connected', `Connected to ${msg.server} ${msg.version} on port ${link.port}.`);
-    flushHeldReplies();
+    setLinkState(link, 'connected', `Connected to ${msg.server} ${msg.version} on port ${link.port}.`);
+    flushHeldReplies(link);
+  } else if (msg?.type === 'info' && link.server) {
+    // The terminal changed folder ([c]); its session tag stays.
+    link.server = { ...link.server, folder: String(msg.folder ?? link.server.folder) };
+    refreshStatus();
   } else if (msg?.type === 'request') {
-    handleRequest(msg);
+    handleRequest(link, msg);
   }
 }
 
-function onSocketClose(socket, event) {
+function onSocketClose(link, socket, event) {
   if (link.socket !== socket) return;
   const wasConnected = link.state === 'connected';
-  forgetSocket();
+  forgetSocket(link);
   if (event.code === CLOSE_BUSY) {
     // Retrying right away would only bounce again; the 30 s alarm keeps trying.
-    setState('disconnected', 'gemini-cli is already connected to another Chrome profile.');
+    setLinkState(link, 'disconnected', `The terminal on port ${link.port} is already connected to another Chrome profile.`, true);
     return;
   }
   if (event.code === CLOSE_PROTOCOL_MISMATCH) {
-    if (link.state !== 'disconnected') setState('disconnected', `Protocol mismatch: ${event.reason || 'update the older side'}.`);
+    if (link.state !== 'disconnected') {
+      setLinkState(link, 'disconnected', `Protocol mismatch: ${event.reason || 'update the older side'}.`, true);
+    }
     return;
   }
-  setState(
+  setLinkState(
+    link,
     'disconnected',
     wasConnected
-      ? 'gemini-cli closed the connection (it may have exited).'
-      : `Could not reach gemini-cli on port ${link.port}. Start it in a terminal, or check the port below.`,
+      ? `The terminal on port ${link.port} closed the connection (it may have exited).`
+      : `Could not reach web-ai-cli on port ${link.port}.`,
   );
-  scheduleRetry();
+  scheduleRetry(link);
 }
 
-function forgetSocket() {
+function forgetSocket(link) {
   link.socket = null;
   link.server = null;
-  pendingChat = null;
+  link.chat = null;
+  link.pendingChat = null;
+  link.held = [];
   clearInterval(link.keepAlive);
-  if (pick?.origin === 'request') cancelPick('gemini-cli disconnected.');
+  if (pick?.origin === 'request' && pick.link === link) cancelPick('web-ai-cli disconnected.');
 }
 
-function scheduleRetry() {
+function scheduleRetry(link) {
   clearTimeout(link.retryTimer);
-  link.retryTimer = setTimeout(connect, link.retryDelay);
+  link.retryTimer = setTimeout(() => connect(link), link.retryDelay);
   link.retryDelay = Math.min(link.retryDelay * 2, MAX_RETRY_MS);
 }
 
@@ -181,16 +251,11 @@ async function setPort(value) {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('The port must be a whole number from 1 to 65535.');
   await chrome.storage.local.set({ port });
-  link.retryDelay = 1000;
-  const old = link.socket;
-  if (old) {
-    forgetSocket();
-    old.close(1000, 'port changed');
-  }
-  await connect();
+  linksReady = buildLinks();
+  await connectAll({ now: true });
 }
 
-function send(payload) {
+function send(link, payload) {
   const socket = link.socket;
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   socket.send(JSON.stringify(payload));
@@ -199,30 +264,72 @@ function send(payload) {
 
 // ---------------------------------------------------------------------------- status: badge + popup
 
+function lastPort() {
+  return Math.min(firstPort + PORT_COUNT - 1, 65535);
+}
+
+function statusDetail(all, connected) {
+  if (connected.length === 1) return connected[0].detail;
+  if (connected.length > 1) return 'Each terminal runs only the tool calls from its own chat.';
+  const refused = all.find((link) => link.problem);
+  if (refused) return refused.detail;
+  if (all.some((link) => link.state === 'connecting')) return 'Connecting to web-ai-cli…';
+  return `web-ai-cli is not running on ports ${firstPort}–${lastPort()}. Start it in a terminal; this reconnects automatically.`;
+}
+
 function statusSnapshot() {
+  const all = [...links.values()];
+  const connected = all.filter((link) => link.state === 'connected');
   return {
-    state: link.state,
-    detail: link.detail,
-    port: link.port,
-    server: link.server,
+    state: connected.length ? 'connected' : all.some((link) => link.state === 'connecting') ? 'connecting' : 'disconnected',
+    detail: statusDetail(all, connected),
+    port: firstPort,
+    last_port: lastPort(),
+    // The terminals found, plus ports that refused this extension.
+    terminals: all
+      .filter((link) => link.state !== 'disconnected' || link.problem)
+      .map((link) => ({
+        port: link.port,
+        state: link.state,
+        detail: link.detail,
+        problem: link.problem,
+        server: link.server ? `${link.server.name} ${link.server.version}` : '',
+        folder: link.server?.folder || '',
+        session: link.server?.session || '',
+        chat: link.chat?.title || '',
+      })),
     picking: Boolean(pick),
     version: EXT_VERSION,
   };
 }
 
-function setState(state, detail) {
-  link.state = state;
-  link.detail = detail;
+function setLinkState(link, state, detail, problem = false) {
+  // Ports where nothing listens are retried often; only real changes reach the badge and the popup.
+  if (link.state === state && link.detail === detail && link.problem === problem) return;
+  Object.assign(link, { state, detail, problem });
   refreshStatus();
 }
 
 function refreshStatus() {
-  const text = pick ? 'PICK' : link.state === 'connected' ? 'ON' : '';
-  chrome.action.setBadgeText({ text });
+  const status = statusSnapshot();
+  const count = status.terminals.filter((terminal) => terminal.state === 'connected').length;
+  chrome.action.setBadgeText({ text: pick ? 'PICK' : count > 1 ? String(count) : count ? 'ON' : '' });
   chrome.action.setBadgeBackgroundColor({ color: pick ? '#b45309' : '#15803d' });
-  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${link.detail}` });
+  chrome.action.setTitle({ title: `Web AI CLI Bridge: ${status.detail}` });
   // Rejects when no popup is open to receive it; that is fine.
-  chrome.runtime.sendMessage({ type: MSG.status, status: statusSnapshot() }).catch(() => {});
+  chrome.runtime.sendMessage({ type: MSG.status, status }).catch(() => {});
+}
+
+// Chat titles change as Gemini names a conversation; read them again before the popup shows them.
+async function refreshChatTitles() {
+  for (const link of links.values()) {
+    if (!link.chat) continue;
+    try {
+      link.chat.title = (await chrome.tabs.get(link.chat.tabId)).title || link.chat.title;
+    } catch {
+      // the tab was closed; the terminal finds out on its next send
+    }
+  }
 }
 
 function flashBadgeError(message) {
@@ -232,28 +339,29 @@ function flashBadgeError(message) {
   setTimeout(refreshStatus, 4000);
 }
 
-// ---------------------------------------------------------------------------- requests from gemini-cli
+// ---------------------------------------------------------------------------- requests from web-ai-cli
 
+// Each handler gets the request's parameters and the link of the terminal that asked.
 const METHODS = {
   'tabs.list': () => listTabs(),
   'dom.query': (params) => runInTab(params.tab_id, 'query', params),
   'dom.inspect': (params) => runInTab(params.tab_id, 'inspect', params),
-  'dom.pick': (params) => requestPick(params),
-  'neon.send': (params) => neonSend(params),
-  'chat.send': (params) => webChatSend(params),
-  'neon.status': () => neonStatus(),
+  'dom.pick': (params, link) => requestPick(params, link),
+  'neon.send': (params, link) => neonSend(params, link),
+  'chat.send': (params, link) => webChatSend(params, link),
+  'neon.status': (params, link) => neonStatus(link),
 };
 
-async function handleRequest({ id, method, params }) {
+async function handleRequest(link, { id, method, params }) {
   let reply;
   try {
     const handler = METHODS[method];
     if (!handler) throw new Error(`Unknown bridge method '${method}'.`);
-    reply = { type: 'response', id, ok: true, result: await handler(params || {}) };
+    reply = { type: 'response', id, ok: true, result: await handler(params || {}, link) };
   } catch (err) {
     reply = { type: 'response', id, ok: false, error: errorMessage(err) };
   }
-  send(reply);
+  send(link, reply);
 }
 
 function tabSummary(tab) {
@@ -330,17 +438,15 @@ function stopPickerIn(tabId) {
 
 const MAX_SEND_TIMEOUT_MS = 10 * 60_000;
 const HELD_REPLY_TTL_MS = 30_000;
-const heldReplies = []; // finished replies that arrived while the socket to gemini-cli was still opening
-let pendingChat = null;
 
-async function webChatSend(params) {
+async function webChatSend(params, link) {
   const url = new URL(params.url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || link.server?.provider !== 'web') {
     throw new Error('Select an HTTP or HTTPS chat URL in the CLI.');
   }
   let tab;
   if (params.new_chat) {
-    pendingChat = null;
+    link.pendingChat = null;
     tab = await chrome.tabs.create({ url: url.href, active: true });
     const deadline = Date.now() + 20000;
     do {
@@ -358,7 +464,7 @@ async function webChatSend(params) {
     await chrome.tabs.update(tab.id, { active: true });
   }
   const delivery = { id: params.delivery_id, tab: tab.id, origin: url.origin };
-  if (params.submit) pendingChat = delivery;
+  if (params.submit) link.pendingChat = delivery;
   try {
     const [injection] = await chrome.scripting.executeScript({
       target: { tabId: tab.id }, func: deliverToChat,
@@ -369,7 +475,7 @@ async function webChatSend(params) {
     delivery.documentId = injection.documentId;
     return { ...injection.result, tab: tabSummary(tab) };
   } catch (error) {
-    if (pendingChat === delivery) pendingChat = null;
+    if (link.pendingChat === delivery) link.pendingChat = null;
     throw error;
   }
 }
@@ -431,12 +537,21 @@ async function waitForTabLoaded(tabId, timeoutMs) {
   throw new Error('The new Gemini tab did not finish loading in time.');
 }
 
-// Where a message from gemini-cli goes: the relay chat it names, a new chat, or else the Gemini tab the
-// user looked at last.
-async function neonTargetTab({ tab_id: tabId, chat_path: expectedPath, new_chat: newChat }) {
+// The connected terminal other than `link` whose relay chat `tab` shows, if any.
+function chatOwner(tab, link) {
+  for (const other of links.values()) {
+    if (other !== link && other.state === 'connected' && other.chat?.tabId === tab.id &&
+        sameChat(other.chat.path, chatPath(tab.url))) return other;
+  }
+  return null;
+}
+
+// Where a message from a terminal goes: the relay chat it names, a new chat, or else the Gemini tab the
+// user looked at last. Chats that other terminals use are never picked for it.
+async function neonTargetTab({ tab_id: tabId, chat_path: expectedPath, new_chat: newChat }, link) {
   const tabs = await geminiTabs();
   if (newChat) {
-    const blank = tabs.find((tab) => tab.status === 'complete' && isNewChatPath(chatPath(tab.url)));
+    const blank = tabs.find((tab) => tab.status === 'complete' && isNewChatPath(chatPath(tab.url)) && !chatOwner(tab, link));
     if (blank) return blank;
     // Keep the account of the Gemini tab used last (…/u/1/app for a second signed-in account).
     const prefix = tabs.length ? chatPath(tabs[0].url).match(/^\/u\/\d+/)?.[0] || '' : '';
@@ -456,19 +571,23 @@ async function neonTargetTab({ tab_id: tabId, chat_path: expectedPath, new_chat:
     if (moved) return moved;
     throw new Error(
       named
-        ? 'The Gemini tab gemini-cli was using now shows a different chat.'
-        : 'The Gemini tab gemini-cli was using has been closed or has left Gemini.',
+        ? 'The Gemini tab this terminal was using now shows a different chat.'
+        : 'The Gemini tab this terminal was using has been closed or has left Gemini.',
     );
   }
   if (!tabs.length) throw new Error(`No Gemini tab is open. Open ${GEMINI_ORIGIN}/app in Chrome.`);
+  const free = tabs.filter((tab) => !chatOwner(tab, link));
+  if (!free.length) {
+    throw new Error('Every open Gemini tab shows the chat of another web-ai-cli terminal. Press [b] in this terminal to start a new chat.');
+  }
   const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return focused && isGeminiUrl(focused.url) ? focused : tabs[0];
+  return free.find((tab) => tab.id === focused?.id) || free[0];
 }
 
-async function neonSend(params) {
+async function neonSend(params, link) {
   const submit = params.submit !== false;
   const timeoutMs = Math.min(Math.max(Number(params.timeout_ms) || 120_000, 5_000), MAX_SEND_TIMEOUT_MS);
-  const tab = await neonTargetTab(params);
+  const tab = await neonTargetTab(params, link);
   // Chrome may hold back rendering in background tabs, so bring the chat to the front of its window; that
   // does not take focus from the terminal. Text left in the box for the user to finish also focuses Chrome.
   if (params.activate !== false || !submit) await chrome.tabs.update(tab.id, { active: true });
@@ -477,10 +596,14 @@ async function neonSend(params) {
     text: String(params.text ?? ''), images: params.images || [], submit, timeout_ms: timeoutMs,
     chat_path: chatPath(tab.url),
   });
-  return { tab: tabSummary(await chrome.tabs.get(tab.id)), ...result };
+  const current = await chrome.tabs.get(tab.id);
+  // This chat is now the terminal's: other terminals' messages go elsewhere, and the popup names it.
+  link.chat = { tabId: tab.id, path: String(result?.chat_path || chatPath(current.url)), title: current.title || '' };
+  refreshStatus();
+  return { tab: tabSummary(current), ...result };
 }
 
-async function neonStatus() {
+async function neonStatus(link) {
   const tabs = [];
   for (const tab of await geminiTabs()) {
     let page;
@@ -489,11 +612,14 @@ async function neonStatus() {
     } catch (err) {
       page = { error: errorMessage(err) };
     }
-    tabs.push({ ...tabSummary(tab), active: tab.active, ...page });
+    const owner = chatOwner(tab, link);
+    const usedBy = owner ? { in_use_by: owner.server?.folder || `port ${owner.port}` } : {};
+    tabs.push({ ...tabSummary(tab), active: tab.active, ...page, ...usedBy });
   }
   return { tabs };
 }
 
+// Every terminal hears every relay reply; each one keeps only replies tagged for it or from its own chat.
 function forwardReply(tab, reply) {
   const data = {
     tab: tabSummary(tab),
@@ -505,17 +631,22 @@ function forwardReply(tab, reply) {
     answered_send: Boolean(reply?.answered_send),
     finished_at: Date.now(),
   };
-  if (link.state === 'connected' && send({ type: 'event', event: 'neon_reply', data })) return;
-  // Hold it only across a reconnect in progress; with gemini-cli not running there is no one to tell.
-  if (!link.socket && !link.opening) return;
-  heldReplies.push(data);
-  heldReplies.splice(0, Math.max(0, heldReplies.length - 5));
+  for (const link of links.values()) {
+    if (link.state === 'connected') {
+      if (link.server?.provider === 'gemini') send(link, { type: 'event', event: 'neon_reply', data });
+    } else if (link.socket || link.opening) {
+      // Hold it only across a reconnect in progress; with no terminal on this port there is no one to tell.
+      link.held.push(data);
+      link.held.splice(0, Math.max(0, link.held.length - 5));
+    }
+  }
 }
 
-function flushHeldReplies() {
-  while (heldReplies.length) {
-    const data = heldReplies.shift();
-    if (link.server?.provider === 'gemini' && Date.now() - data.finished_at <= HELD_REPLY_TTL_MS) send({ type: 'event', event: 'neon_reply', data });
+function flushHeldReplies(link) {
+  for (const data of link.held.splice(0)) {
+    if (link.server?.provider === 'gemini' && Date.now() - data.finished_at <= HELD_REPLY_TTL_MS) {
+      send(link, { type: 'event', event: 'neon_reply', data });
+    }
   }
 }
 
@@ -528,11 +659,12 @@ async function injectNeonIntoOpenTabs() {
 
 // ---------------------------------------------------------------------------- element picker
 
-// At most one pick session. origin 'request' = browser_pick from gemini-cli, 'user' = popup or shortcut.
+// At most one pick session. origin 'request' = browser_pick from a terminal (its link answers the request),
+// 'user' = popup or shortcut (every terminal hears about the pick).
 // The session follows the user across tab switches until they click, press Esc, or it times out.
-let pick = null; // { origin, tabId, timer, armError, settle: { resolve, reject } }
+let pick = null; // { origin, link, tabId, timer, armError, settle: { resolve, reject } }
 
-async function beginPick({ origin, tabId, timeoutMs }) {
+async function beginPick({ origin, tabId, timeoutMs, link = null }) {
   const tab = await resolveTab(tabId);
   if (tabId !== undefined && tabId !== null) {
     await chrome.tabs.update(tab.id, { active: true });
@@ -540,7 +672,7 @@ async function beginPick({ origin, tabId, timeoutMs }) {
   }
   cancelPick('Replaced by a newer pick request.');
 
-  const session = { origin, tabId: null, timer: null, armError: null, settle: null };
+  const session = { origin, link, tabId: null, timer: null, armError: null, settle: null };
   const done = new Promise((resolve, reject) => {
     session.settle = { resolve, reject };
   });
@@ -585,10 +717,10 @@ async function beginUserPick() {
   }
 }
 
-async function requestPick(params) {
+async function requestPick(params, link) {
   const timeoutMs = Math.min(Math.max(Number(params.timeout_ms) || 90_000, 5_000), MAX_PICK_TIMEOUT_MS);
   // If the active tab cannot be scripted, keep waiting: the user may switch to the tab they mean.
-  const { done } = await beginPick({ origin: 'request', tabId: params.tab_id, timeoutMs });
+  const { done } = await beginPick({ origin: 'request', tabId: params.tab_id, timeoutMs, link });
   return done;
 }
 
@@ -616,13 +748,17 @@ function finishPick(tab, element) {
     rememberPick(result, true);
     return;
   }
-  // A user pick (or one that outlived a worker restart): push it to gemini-cli as an event.
+  // A user pick (or one that outlived a worker restart): push it to the terminals as an event. Each
+  // shows it, and [e] in the one the user means hands it to that terminal's chat.
   session?.settle.resolve(result);
   deliverUserPick(result);
 }
 
 function deliverUserPick(result) {
-  const sent = link.state === 'connected' && send({ type: 'event', event: 'element_picked', data: result });
+  let sent = false;
+  for (const link of connectedLinks()) {
+    if (send(link, { type: 'event', event: 'element_picked', data: result })) sent = true;
+  }
   rememberPick(result, sent);
   return sent;
 }
@@ -634,9 +770,9 @@ async function rememberPick(result, sent) {
 async function resendLastPick() {
   const { lastPicked } = await chrome.storage.session.get('lastPicked');
   if (!lastPicked) throw new Error('Nothing has been picked yet.');
-  if (link.state !== 'connected') throw new Error('gemini-cli is not connected.');
+  if (!connectedLinks().length) throw new Error('web-ai-cli is not connected.');
   const { tab, element } = lastPicked;
-  if (!deliverUserPick({ tab, element })) throw new Error('Sending failed; gemini-cli may have just disconnected.');
+  if (!deliverUserPick({ tab, element })) throw new Error('Sending failed; web-ai-cli may have just disconnected.');
 }
 
 // Follow the user to whichever tab they activate, and re-arm after the page navigates.
@@ -664,7 +800,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 const POPUP_HANDLERS = {
   [MSG.getStatus]: async () => {
-    if (!link.socket) connect(); // opening the popup is a good moment to retry
+    await ensureLinks();
+    connectAll({ now: true }); // opening the popup is a good moment to look for terminals
+    await refreshChatTitles();
     const shortcut = (await chrome.commands.getAll()).find((c) => c.name === 'pick-element')?.shortcut || '';
     return { status: statusSnapshot(), shortcut };
   },
@@ -677,8 +815,7 @@ const POPUP_HANDLERS = {
     return {};
   },
   [MSG.reconnect]: async () => {
-    link.retryDelay = 1000;
-    await connect();
+    await connectAll({ now: true });
     return {};
   },
   [MSG.setPort]: async (msg) => {
@@ -698,16 +835,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return undefined;
   }
   if (msg?.type === MSG.neonReply && sender.tab && isGeminiUrl(sender.tab.url)) {
-    if (!link.server || link.server.provider === 'gemini') forwardReply(sender.tab, msg.reply);
+    forwardReply(sender.tab, msg.reply);
     return undefined;
   }
   if (msg?.type === 'wg:chat-reply') {
-    if (link.server?.provider === 'web' && pendingChat && sender.frameId === 0 &&
-        msg.delivery_id === pendingChat.id && sender.tab?.id === pendingChat.tab &&
-        sender.origin === pendingChat.origin && sender.documentId === pendingChat.documentId &&
-        msg.chat_path === sender.tab.url) {
-      pendingChat = null;
-      send({ type: 'event', event: 'chat_reply', data: {
+    // The reply goes to the one terminal whose delivery it answers.
+    const link = [...links.values()].find((candidate) => {
+      const pending = candidate.pendingChat;
+      return candidate.server?.provider === 'web' && pending && sender.frameId === 0 &&
+        msg.delivery_id === pending.id && sender.tab?.id === pending.tab &&
+        sender.origin === pending.origin && sender.documentId === pending.documentId &&
+        msg.chat_path === sender.tab.url;
+    });
+    if (link) {
+      link.pendingChat = null;
+      send(link, { type: 'event', event: 'chat_reply', data: {
         tab: tabSummary(sender.tab), chat_path: msg.chat_path, delivery_id: msg.delivery_id,
         text: msg.text, code_blocks: msg.code_blocks, finished_at: Date.now(),
       } });
@@ -715,10 +857,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return undefined;
   }
   if (msg?.type === MSG.wake) {
-    if (!link.socket) {
-      link.retryDelay = 1000;
-      connect();
-    }
+    connectAll({ now: true });
     return undefined;
   }
   const handler = POPUP_HANDLERS[msg?.type];
@@ -735,7 +874,7 @@ chrome.commands.onCommand.addListener((command) => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) connect();
+  if (alarm.name === RECONNECT_ALARM) connectAll();
 });
 
 async function ensureReconnectAlarm() {
@@ -751,8 +890,8 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(ensureReconnectAlarm);
 
 // Handy from the service worker console, and used by the end-to-end test.
-globalThis.winGeminiBridge = { connect, status: statusSnapshot, pick: beginUserPick };
+globalThis.winGeminiBridge = { connect: connectAll, status: statusSnapshot, pick: beginUserPick };
 
 ensureReconnectAlarm();
 refreshStatus();
-connect();
+connectAll();

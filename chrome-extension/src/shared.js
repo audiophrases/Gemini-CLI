@@ -1,8 +1,11 @@
 // Constants shared by the service worker and the popup.
-// BRIDGE_PROTOCOL and DEFAULT_PORT must match src/win_gemini_cli/bridge.py (checked by the Python tests).
+// BRIDGE_PROTOCOL, DEFAULT_PORT and PORT_COUNT must match src/win_gemini_cli/bridge.py (checked by the Python tests).
 
 export const BRIDGE_PROTOCOL = 'win-gemini-bridge/v1';
 export const DEFAULT_PORT = 17337;
+// Each web-ai-cli terminal takes the first free port of PORT_COUNT ports from the first port, and the
+// extension connects to every terminal it finds there.
+export const PORT_COUNT = 10;
 // Plain-HTTP health check answered with BRIDGE_PROTOCOL; probing first keeps refused WebSocket
 // attempts (which Chrome lists as extension errors) out of chrome://extensions.
 export const PROBE_PATH = '/probe';

@@ -26,6 +26,7 @@ from rich.text import Text
 from . import __version__, clipboard
 from .autopilot import DEFAULT_MAX_AUTO_TURNS, ChatAutopilot, reply_to_relay_text
 from .bridge import (
+    BRIDGE_PORT_COUNT,
     DEFAULT_BRIDGE_PORT,
     DEFAULT_EXTENSION_ID,
     BridgeError,
@@ -44,6 +45,7 @@ from .protocol import (
 )
 from .runner import RelayRunner
 from .safety import SafetyAssessment
+from .sessions import SessionInfo, SessionRegistry, session_tag
 from .tools import get_all_tools
 from .tools.browser import format_picked_element_message
 from .web_ui import WorkspaceServer, folder_root, run_workspace
@@ -104,13 +106,22 @@ def _print_banner(
     auto_watch: bool,
     bridge: BrowserBridge | None,
     autopilot: ChatAutopilot,
+    others: list[SessionInfo] | None = None,
 ) -> None:
     body = Text()
     body.append("Web AI CLI ", style="bold bright_cyan")
     body.append(f"v{__version__}", style="dim")
     body.append(f"  |  Protocol: {PROTOCOL_VERSION}\n", style="dim")
     body.append("Workspace (cwd): ", style="bold")
-    body.append(f"{ctx.cwd.as_posix()}\n", style="bright_white")
+    body.append(ctx.cwd.as_posix(), style="bright_white")
+    if ctx.session_tag:
+        body.append("  |  Session: ", style="bold")
+        body.append(ctx.session_tag, style="bright_white")
+    body.append("\n")
+    if others:
+        body.append("Other terminals: ", style="bold")
+        body.append(", ".join(_describe_terminal(other) for other in others), style="bright_white")
+        body.append("  (each runs only the tool calls tagged with its session)\n", style="dim")
     body.append("Approval mode: ", style="bold")
     body.append(f"{mode.value}", style="yellow")
     if mode is ApprovalMode.AUTO:
@@ -122,7 +133,13 @@ def _print_banner(
     body.append("\nChrome bridge: ", style="bold")
     if bridge is not None:
         body.append(bridge.url, style="bright_white")
-        body.append("  (waiting for the Web AI CLI Bridge extension)", style="dim")
+        if bridge.port == DEFAULT_BRIDGE_PORT:
+            hint = "waiting for the Web AI CLI Bridge extension"
+        elif DEFAULT_BRIDGE_PORT < bridge.port < DEFAULT_BRIDGE_PORT + BRIDGE_PORT_COUNT:
+            hint = "another terminal has the first port; the extension finds this one from version 0.5.0"
+        else:
+            hint = "set this port as the first port in the extension's popup, under Connection"
+        body.append(f"  ({hint})", style="dim")
     else:
         body.append("off", style="yellow")
     body.append("\nChat delivery: ", style="bold")
@@ -132,6 +149,11 @@ def _print_banner(
     else:
         body.append("clipboard (copy and paste)", style="yellow")
     console.print(Panel(body, border_style="cyan", box=box.ROUNDED))
+
+
+def _describe_terminal(info: SessionInfo) -> str:
+    port = f", port {info.bridge_port}" if info.bridge_port else ""
+    return f"{info.folder} ({info.tag}{port})"
 
 
 def _print_tools_table() -> None:
@@ -357,6 +379,8 @@ class RelaySession:
     chat_log: ChatLog = field(default_factory=ChatLog)
     # The approval mode the terminal last reported. The web UI can change the mode at any time.
     mode_shown: ApprovalMode | None = None
+    # The other web-ai-cli terminals on this computer, which share the clipboard and the Chrome extension.
+    registry: SessionRegistry | None = None
 
     def __post_init__(self) -> None:
         self.chat_log.describe = lambda: _chat_status(self)
@@ -468,10 +492,48 @@ def _print_chat_answer(text: str, title: str = "Chat reply") -> None:
     console.print(Panel(Text(text.strip() or "(empty reply)"), title=title, border_style="green", box=box.ROUNDED))
 
 
+def _other_terminals(session: RelaySession) -> list[SessionInfo]:
+    return session.registry.others() if session.registry is not None else []
+
+
+def _is_for_this_terminal(session: RelaySession, tag: str | None, source: str, *, from_my_chat: bool = False) -> bool:
+    """Whether a reply from the chat should be handled here, when other web-ai-cli terminals may be running.
+
+    The clipboard and the extension's replies reach every terminal. A reply is this terminal's when it
+    carries this terminal's session tag, or when no other terminal runs. Otherwise a reply tagged for a
+    running terminal is left to it, and an untagged one is handled only if it came from this terminal's
+    own chat tab. [p] and [m] ("manual") always run here.
+    """
+    if source == "manual" or (tag is not None and tag == session.runner.ctx.session_tag):
+        return True
+    others = _other_terminals(session)
+    owner = next((other for other in others if other.tag == tag), None) if tag else None
+    if owner is None and (not others or from_my_chat):
+        return True
+    if source == "clipboard":  # replies from the extension are left alone quietly: every terminal gets them
+        if owner is not None:
+            console.print(
+                f"[dim]Skipped the copied reply: its session tag {escape(owner.tag)} belongs to the terminal in "
+                rf"{escape(owner.folder)}. Press \[p] to run it here instead.[/dim]"
+            )
+        else:
+            folders = ", ".join(sorted({other.folder for other in others}))
+            console.print(
+                "[yellow]The copied reply has no session tag for this terminal, and other web-ai-cli terminals are "
+                rf"running ({escape(folders)}), so it did not run here. Press \[p] to run it in this terminal.[/yellow]"
+            )
+    return False
+
+
 def _handle_chat_reply(session: RelaySession, data: dict[str, Any]) -> None:
     """A finished reply in a relay conversation, reported by the extension's Gemini content script."""
     ap = session.autopilot
     if not ap.accepts_reply(data) or ap.is_stale(data):
+        return
+    text = reply_to_relay_text(data)
+    parsed = parse_relay_message(text)
+    if not _is_for_this_terminal(session, parsed.session, "browser", from_my_chat=ap.owns_chat(data)):
+        ap.note_other_chat(parsed.raw_json)  # another terminal's conversation
         return
     if not ap.enabled:
         if not session.told_autopilot_off:
@@ -481,7 +543,7 @@ def _handle_chat_reply(session: RelaySession, data: dict[str, Any]) -> None:
             )
         return
     ap.note_reply(data)
-    _handle_inbound_text(reply_to_relay_text(data), session, source="browser")
+    _handle_inbound_text(text, session, source="browser")
 
 
 def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipboard") -> None:
@@ -504,6 +566,13 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
         return
 
     relay_state.mark_processed(text)
+    # A copy of a reply that already ran here falls through to the duplicate check below.
+    if source == "clipboard" and not session.autopilot.recently_handled(parsed.raw_json):
+        if session.autopilot.from_other_chat(parsed.raw_json):
+            console.print("[dim]Skipped the copied reply: it comes from another terminal's chat, which handles it.[/dim]")
+            return
+        if not _is_for_this_terminal(session, parsed.session, source):
+            return
     if source != "manual" and session.autopilot.seen_from_other_source(parsed.raw_json, source):
         console.print("[dim]Skipped a second copy of the last reply (it came from both the chat tab and the clipboard).[/dim]")
         return
@@ -512,7 +581,7 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
         err = parsed.error or "Unknown JSON parse error"
         console.print(Panel(Text(err), title="Relay JSON parse error", border_style="red"))
         chat_log.add("notice", f"Could not read the chat's tool calls: {err}")
-        correction = format_parse_error(err)
+        correction = format_parse_error(err, runner.ctx.session_tag)
         session.parse_errors_in_row += 1
         if source == "browser" and session.parse_errors_in_row > MAX_AUTO_PARSE_RETRIES:
             relay_state.publish_outbound(correction)
@@ -588,7 +657,8 @@ def _handle_inbound_text(text: str, session: RelaySession, source: str = "clipbo
 
 
 def _format_followup_task(task: str, ctx: ExecutionContext) -> str:
-    return f"{USER_TASK_HEADER}\ncwd: `{ctx.cwd.as_posix()}`\n\n{task.strip()}"
+    session = f" | session: {ctx.session_tag}" if ctx.session_tag else ""
+    return f"{USER_TASK_HEADER}\ncwd: `{ctx.cwd.as_posix()}`{session}\n\n{task.strip()}"
 
 
 def _chat_call(call: ToolCall, **result: Any) -> dict[str, Any]:
@@ -743,6 +813,8 @@ def _print_autopilot_status(session: RelaySession) -> None:
             detail = "[yellow]prompt box not found (signed out, or still loading?)[/yellow]"
         else:
             detail = "[green]ready[/green]" + (" [cyan](Writing)[/cyan]" if tab.get("generating") else "")
+        if tab.get("in_use_by"):
+            detail += f" [dim](used by the terminal in {escape(str(tab['in_use_by']))})[/dim]"
         console.print(
             f"  [dim]tab {escape(str(tab.get('id')))}[/dim] {escape(str(tab.get('title') or ''))} "
             f"[dim]{escape(str(tab.get('chat_path') or ''))}[/dim] {detail}"
@@ -782,6 +854,12 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
             )
         else:
             console.print(f"[bold]Chrome bridge:[/bold] {bridge.url} [yellow]waiting for extension[/yellow]")
+        if runner.ctx.session_tag:
+            console.print(f"[bold]Session:[/bold] {escape(runner.ctx.session_tag)}")
+        others = _other_terminals(session)
+        if others:
+            listed = ", ".join(_describe_terminal(other) for other in others)
+            console.print(f"[bold]Other terminals:[/bold] {escape(listed)}")
         _print_autopilot_status(session)
         console.print(f"[dim]Log file: {runner.log_path.as_posix()}[/dim]")
         return True
@@ -904,6 +982,11 @@ def _handle_command_action(key: str, session: RelaySession) -> bool:
             if p.is_dir():
                 runner.ctx.cwd = p
                 console.print(f"[green]✓ Changed active cwd to: {p.as_posix()}[/green]")
+                # The session tag stays: the chat already uses it. Only the folder shown to others changes.
+                if session.registry is not None:
+                    session.registry.update(folder=p.as_posix())
+                if runner.ctx.bridge is not None:
+                    runner.ctx.bridge.set_folder(p.as_posix())
                 if session.workspace_ui is not None:
                     _open_web_ui(session, open_browser=False)  # the open page follows the new folder
             else:
@@ -1004,31 +1087,49 @@ def run_interactive_relay(args: argparse.Namespace) -> int:
         return 0
 
     if args.print_prompt:
+        ctx.session_tag = session_tag(start_cwd)
         print(build_bootstrap_prompt(tools, ctx, task=args.task))
         return 0
 
-    ctx.bridge = _start_bridge(args)
+    registry = SessionRegistry(data_dir / "sessions")
     try:
-        return _run_relay_session(args, ctx, mode, tools, auto_watch)
-    finally:
-        # The bridge's connection threads are non-daemon: always stop it or the process cannot exit.
+        ctx.session_tag = registry.register(start_cwd).tag
+        ctx.bridge = _start_bridge(args, ctx)
         if ctx.bridge is not None:
-            ctx.bridge.stop()
+            registry.update(bridge_port=ctx.bridge.port)
+        try:
+            return _run_relay_session(args, ctx, mode, tools, auto_watch, registry)
+        finally:
+            # The bridge's connection threads are non-daemon: always stop it or the process cannot exit.
+            if ctx.bridge is not None:
+                ctx.bridge.stop()
+    finally:
+        registry.close()
 
 
-def _start_bridge(args: argparse.Namespace) -> BrowserBridge | None:
+def _start_bridge(args: argparse.Namespace, ctx: ExecutionContext) -> BrowserBridge | None:
+    """Listen for the Chrome extension: on --bridge-port, or else on the first free port of the range it tries."""
     if args.no_bridge:
         return None
     origins = {extension_origin(DEFAULT_EXTENSION_ID), *args.bridge_allow_origin}
-    bridge = BrowserBridge(port=args.bridge_port, allowed_origins=origins, chat_provider=_chat_provider(args))
+    fixed = args.bridge_port is not None
+    bridge = BrowserBridge(
+        port=args.bridge_port if fixed else DEFAULT_BRIDGE_PORT, allowed_origins=origins,
+        chat_provider=_chat_provider(args), port_count=1 if fixed else BRIDGE_PORT_COUNT,
+        folder=ctx.cwd.as_posix(), session=ctx.session_tag or "",
+    )
     try:
         bridge.start()
     except OSError as exc:
-        console.print(
-            f"[yellow]Chrome bridge off: cannot listen on 127.0.0.1:{args.bridge_port} "
-            f"({exc.strerror or exc}). Is another gemini-cli already running? "
-            "Use --bridge-port to pick another port (and set the same port in the extension popup).[/yellow]"
-        )
+        if fixed:
+            where, fix = (f"127.0.0.1:{args.bridge_port}",
+                          "Is another web-ai-cli using it? Leave out --bridge-port to take the next free port.")
+        else:
+            last = DEFAULT_BRIDGE_PORT + BRIDGE_PORT_COUNT - 1
+            where, fix = (f"any port from 127.0.0.1:{DEFAULT_BRIDGE_PORT} to {last}",
+                          f"Close a web-ai-cli terminal, or use --bridge-port with a free port and set it as the "
+                          "first port in the extension's popup.")
+        console.print(f"[yellow]Chrome bridge off: cannot listen on {where} ({escape(str(exc.strerror or exc))}). {fix}[/yellow]")
         return None
     return bridge
 
@@ -1067,6 +1168,7 @@ def _run_relay_session(
     mode: ApprovalMode,
     tools: list[ToolSpec],
     auto_watch: bool,
+    registry: SessionRegistry | None = None,
 ) -> int:
     autopilot = ChatAutopilot(
         ctx.bridge,
@@ -1077,7 +1179,8 @@ def _run_relay_session(
         enabled=ctx.bridge is not None and auto_watch and not args.no_autopilot,
         max_auto_turns=max(1, args.max_auto_turns),
     )
-    _print_banner(ctx, mode, len(tools), auto_watch, ctx.bridge, autopilot)
+    _print_banner(ctx, mode, len(tools), auto_watch, ctx.bridge, autopilot,
+                  registry.others() if registry is not None else None)
 
     session = RelaySession(
         runner=RelayRunner(ctx=ctx, mode=mode),
@@ -1085,6 +1188,7 @@ def _run_relay_session(
         autopilot=autopilot,
         auto_watch=auto_watch,
         ui_port=args.ui_port,
+        registry=registry,
     )
 
     initial_task = args.task
@@ -1210,11 +1314,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not automatically overwrite the clipboard with the bootstrap prompt on startup.",
     )
+    env_port = os.environ.get("WIN_GEMINI_BRIDGE_PORT", "").strip()
     parser.add_argument(
         "--bridge-port",
         type=int,
-        default=int(os.environ.get("WIN_GEMINI_BRIDGE_PORT") or DEFAULT_BRIDGE_PORT),
-        help=f"Localhost port for the Chrome extension bridge (default {DEFAULT_BRIDGE_PORT}, env WIN_GEMINI_BRIDGE_PORT).",
+        default=int(env_port) if env_port else None,
+        help=f"Localhost port for the Chrome extension bridge (env WIN_GEMINI_BRIDGE_PORT). By default each terminal "
+             f"takes the first free port from {DEFAULT_BRIDGE_PORT} to {DEFAULT_BRIDGE_PORT + BRIDGE_PORT_COUNT - 1}, "
+             "and the extension connects to all of them.",
     )
     parser.add_argument("--no-bridge", action="store_true", help="Do not start the Chrome extension bridge.")
     target = parser.add_mutually_exclusive_group()

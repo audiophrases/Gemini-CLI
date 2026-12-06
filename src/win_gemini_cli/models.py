@@ -38,6 +38,8 @@ class ExecutionContext:
     session_dir: Path
     default_shell: str = "pwsh"
     bridge: BrowserBridge | None = None  # Chrome extension link; None when --no-bridge
+    # Names this terminal in the chat's tool-call JSON, so other terminals on the same computer skip it.
+    session_tag: str | None = None
 
 
 @dataclass(slots=True)
@@ -82,6 +84,7 @@ class ParsedRelayMessage:
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
     raw_json: str | None = None
+    session: str | None = None  # the "session" tag in the JSON: which terminal the reply is for
 
 
 @dataclass(slots=True)
